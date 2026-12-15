@@ -17,12 +17,8 @@ A powerful TypeScript-based CLI application that allows querying data using natu
 
 1. **Node.js 18 or higher**
 2. **Ollama** installed and running locally
-3. **Python 3.8+** with pip
-4. **Required Python packages**:
-   ```bash
-   pip install fastapi uvicorn pandas python-multipart
-   ```
-5. **Backend server** running on port 8000 (from the parent directory)
+3. **Python 3.12+** with pip (the server's dependencies are pinned in `mcp-server-python/requirements.txt`)
+4. **Docker** (optional) to run the server as a container
 
 ## 🛠️ Setup
 
@@ -85,6 +81,7 @@ A powerful TypeScript-based CLI application that allows querying data using natu
 
 4. **Useful commands**:
    - `help` - Show help information
+   - `next` (or `more`) - Show the next page of the last results
    - `exit` - Quit the application
 
 ## 📚 Query Examples
@@ -102,12 +99,12 @@ Here are some example queries you can try:
   ```
   > Show employees with 20-40 project hours
   > Find people with more than 30 project hours
-  > List employees with less than 10 project hours -- giving wrong result
+  > List employees with less than 10 project hours
   ```
 
 - Date ranges:
   ```
-  > Show employees who joined after January 2023 - giving wrong result
+  > Show employees who joined after January 2023
   > Find people who joined between 2022 and 2023
   ```
 
@@ -115,13 +112,18 @@ Here are some example queries you can try:
   ```
   > Show the top 5 employees by project hours
   > List employees sorted by name in descending order
-  > Show the 10 most recent hires -- # this is still giving error
+  > Show the 10 most recent hires
   ```
 
 - Combined queries:
   ```
   > Find active employees in Engineering with more than 20 project hours
-  > Show me managers in the Sales department who joined in the last year -- # this is still giving error
+  > Show me managers in the Sales department who joined in the last year
+  ```
+
+- Text search:
+  ```
+  > Anyone mentioning analytics
   ```
 
 ## 🧩 Project Structure
@@ -146,16 +148,53 @@ custom-data-query-agent/
 
 ## 🔧 Configuration
 
-### Frontend Configuration (`mcp-agent-typescript/src/config/llmConfig.ts`)
-- `model`: The Ollama model to use (default: 'llama3')
-- `temperature`: Controls randomness in the LLM's responses (0.0 to 1.0)
-- `maxTokens`: Maximum number of tokens to generate
-- `systemPrompt`: Instructions for the LLM on how to process queries
+Everything is set with environment variables. Nothing secret lives in the code.
 
-### Backend Configuration (`mcp-server-python/main.py`)
-- `DATA_FILE_PATH`: Path to the CSV data file
-- `SERVER_HOST` and `SERVER_PORT`: Server binding configuration
-- `DEBUG_MODE`: Enable/disable debug logging
+### CLI agent (`mcp-agent-typescript`)
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `QUERY_SERVER_URL` | `http://localhost:8000` | Base URL of the query server (use `https://` for a deployed server) |
+| `QUERY_API_KEY` | not set | Sent as `X-API-Key`; must match the server's `API_KEY` |
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server |
+| `OLLAMA_MODEL` | `llama3` | Ollama model |
+| `DEBUG_QUERY_AGENT` | not set | Set to `1` to print prompts, model output and request bodies |
+
+### Query server (`mcp-server-python`)
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `API_KEY` | not set | When set, `POST /query` requires the `X-API-Key` header. Always set it when the server is reachable from the internet |
+| `DATA_FILE_PATH` | `data/sample_data.csv` | CSV file to serve |
+| `ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed by CORS (`*` is ignored) |
+| `DOCS_ENABLED` | `true` | Serve `/docs` and `/openapi.json` |
+| `LOG_LEVEL` | `INFO` | Python log level |
+| `PORT` | `8000` | Port inside the container |
+
+### Endpoints
+- `GET /health` reports `{"status":"ok","records":N}` (no key needed)
+- `GET /schema` lists columns, known departments, statuses and roles, and the date and hours ranges. The CLI loads it at start-up and gives these values and today's date to the model, so "eng" maps to "Engineering" and "last year" resolves to a real date
+- `POST /query` takes `{filters, ranges, search, sort, limit, offset}`; unknown fields are rejected with 422. `search` matches text in name, department, role and status. The response's `metadata` has `total_matches` and `has_more`
+
+## 🚢 CI/CD and deployment
+
+GitHub Actions in `.github/workflows`:
+- **CI** (every push and pull request): ruff lint and format check, pytest, `pip-audit`, TypeScript type-check, build and tests, `npm audit`, and a Docker build with a smoke test.
+- **CodeQL**: static security analysis for Python and TypeScript.
+- **Deploy** (after CI passes on `main`, or by hand): publishes the server image to `ghcr.io/<owner>/custom-data-query-agent/query-server` and triggers a Render deploy through the `RENDER_DEPLOY_HOOK_URL` secret, then waits for `/health` at the `RENDER_SERVICE_URL` variable.
+
+`render.yaml` describes a free Render web service built from `mcp-server-python/Dockerfile`, with a generated `API_KEY`.
+
+Run the server in Docker locally:
+```bash
+docker build -t query-server mcp-server-python
+docker run -p 8000:8000 -e API_KEY=change-me query-server
+```
+
+## 🔒 Security
+
+- The model's output is never executed. The CLI validates it against a whitelist (`queryValidator.ts`) and the server validates it again with strict Pydantic models.
+- Text filters are compared as plain text (no regular expressions, no SQL, no eval).
+- Optional API-key auth, request size limits, bounded `limit`/`offset`, generic error messages and security headers.
+- The container runs as a non-root user.
 
 ## 🐛 Debugging
 
@@ -193,12 +232,14 @@ We welcome contributions! Here's how to get started:
 3. Make your changes
 4. Run tests and ensure code quality:
    ```bash
-   # TypeScript
-   npm run lint
+   # TypeScript (in mcp-agent-typescript)
+   npm run typecheck
    npm test
-   
-   # Python
-   flake8 .
+
+   # Python (in mcp-server-python)
+   pip install -r requirements-dev.txt
+   ruff check . && ruff format --check .
+   pytest
    ```
 5. Commit your changes with a clear message (`git commit -m 'feat: add amazing feature'`)
 6. Push to the branch (`git push origin feature/amazing-feature`)

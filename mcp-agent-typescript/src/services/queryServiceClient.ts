@@ -1,210 +1,99 @@
-// src/services/queryServiceClient.ts
-import axios from 'axios';
-import type { AxiosError } from 'axios';
-import { isAxiosError } from 'axios';
+import axios, { isAxiosError } from 'axios';
+import { env } from '../config/env.js';
+import type { StructuredQuery } from './queryValidator.js';
+import type { DataContext } from './promptBuilder.js';
 
-// The URL of our Python MCP server
-const SERVER_URL = 'http://localhost:8000/query';
-
-export interface QueryFilters {
-  // Basic filters
-  department?: string | string[];
-  name?: string | string[];
-  role?: string | string[];
-  status?: 'active' | 'inactive' | 'on_leave';
-  
-  // Numeric ranges
-  min_hours?: number;
-  max_hours?: number;
-  
-  // Date ranges
-  join_date_after?: string;  // YYYY-MM-DD format
-  join_date_before?: string; // YYYY-MM-DD format
-  
-  // Search and pagination
-  search?: string;
-  sort_by?: string;
-  sort_order?: 'asc' | 'desc';
-  limit?: number;
-  offset?: number;
-  
-  // Allow additional properties for flexibility
-  [key: string]: unknown;
-}
-
-// Define the structure of a data record
 export interface DataRecord {
   id: number;
   name: string;
-  email?: string;
   department: string;
   role?: string;
   project_hours: number;
-  join_date?: string; // ISO date string
-  status?: 'active' | 'inactive' | 'on_leave';
-  [key: string]: unknown; // Allow additional fields
+  join_date?: string;
+  status?: string;
+  [key: string]: unknown;
 }
 
-// Define pagination metadata
-interface PaginationInfo {
-  total: number;
-  page: number;
-  page_size: number;
-  total_pages: number;
+export interface QueryMetadata {
+  total_matches?: number;
+  returned?: number;
+  limit?: number;
+  offset?: number;
+  has_more?: boolean;
+  [key: string]: unknown;
 }
 
-// Define the structure for a successful response
-interface SuccessResponse {
-  data: DataRecord[];
-  pagination?: PaginationInfo;
-  metadata?: {
-    query_time_ms?: number;
-    total_matches?: number;
-    [key: string]: unknown;
-  };
-}
-
-// Define the structure for an error response
-interface ErrorResponse {
+export interface ErrorResponse {
   error: string;
-  details?: string | Record<string, unknown>;
+  details?: unknown;
   code?: string | number;
-  timestamp?: string;
 }
 
-// Define a discriminated union type for the response
-type QueryResult = 
-  | { success: true; data: DataRecord[]; pagination?: PaginationInfo; metadata?: Record<string, unknown> }
+export type QueryResult =
+  | { success: true; data: DataRecord[]; metadata?: QueryMetadata }
   | { success: false; error: ErrorResponse };
 
-/**
- * Sends a query to the server with the specified filters
- * @param filters Query filters and options
- * @returns Promise with query results or error
- */
-export async function queryCustomData(filters?: QueryFilters): Promise<QueryResult> {
+interface SuccessBody {
+  data?: DataRecord[];
+  metadata?: QueryMetadata;
+}
+
+function authHeaders(): Record<string, string> {
+  return env.queryApiKey ? { 'X-API-Key': env.queryApiKey } : {};
+}
+
+/** Fetch column names and known values. Returns undefined if the server can't provide them. */
+export async function fetchDataContext(): Promise<DataContext | undefined> {
   try {
-    console.log(`[Client] Sending query to ${SERVER_URL}`);
-    console.debug('[Client] Query filters:', JSON.stringify(filters || {}, null, 2));
+    const response = await axios.get<DataContext>(`${env.queryServerUrl}/schema`, {
+      headers: { Accept: 'application/json', ...authHeaders() },
+      timeout: 10_000,
+      maxRedirects: 0,
+      maxContentLength: 1024 * 1024,
+    });
+    return typeof response.data === 'object' && response.data !== null ? response.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
-    // Prepare the request body with filters
-    const requestBody: Record<string, unknown> = {};
-    
-    // Add filters if provided
-    if (filters) {
-      // Handle basic filters
-      const { 
-        department, name, role, status,
-        min_hours, max_hours,
-        join_date_after, join_date_before,
-        search, sort_by, sort_order,
-        limit, offset,
-        ...restFilters
-      } = filters;
-      
-      // Add explicit filters
-      const explicitFilters: Record<string, unknown> = {};
-      if (department) explicitFilters.department = department;
-      if (name) explicitFilters.name = name;
-      if (role) explicitFilters.role = role;
-      if (status) explicitFilters.status = status;
-      
-      // Add ranges
-      const ranges: {
-        project_hours?: { gte?: number; lte?: number; gt?: number; lt?: number };
-        join_date?: { after?: string; before?: string };
-        [key: string]: unknown;
-      } = {};
-      
-      if (min_hours !== undefined || max_hours !== undefined) {
-        ranges.project_hours = {};
-        if (min_hours !== undefined) ranges.project_hours.gte = min_hours;
-        if (max_hours !== undefined) ranges.project_hours.lte = max_hours;
-      }
-      
-      if (join_date_after || join_date_before) {
-        ranges.join_date = {};
-        if (join_date_after) ranges.join_date.after = join_date_after;
-        if (join_date_before) ranges.join_date.before = join_date_before;
-      }
-      
-      // Add search and sort
-      if (search) requestBody.search = search;
-      if (sort_by) {
-        requestBody.sort = {
-          field: sort_by,
-          order: sort_order || 'asc'
-        };
-      }
-      
-      // Add pagination
-      if (limit !== undefined) requestBody.limit = limit;
-      if (offset !== undefined) requestBody.offset = offset;
-      
-      // Add filters and ranges to request body
-      if (Object.keys(explicitFilters).length > 0) requestBody.filters = explicitFilters;
-      if (Object.keys(ranges).length > 0) requestBody.ranges = ranges;
-      
-      // Add any additional filters
-      if (Object.keys(restFilters).length > 0) {
-        requestBody.additional_filters = restFilters;
-      }
-    }
+/** Sends an already-validated query to the server. */
+export async function queryCustomData(query: StructuredQuery): Promise<QueryResult> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+  };
+  Object.assign(headers, authHeaders());
 
-    // Make the API request
-    const response = await axios.post<SuccessResponse>(
-      SERVER_URL, 
-      requestBody,
-      {
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-        },
-        timeout: 30000, // 30 second timeout
-      }
-    );
+  if (env.debug) console.debug('[client] request body:', JSON.stringify(query));
 
-    // Log successful response summary
-    console.log(`[Client] Query successful. Received ${response.data.data?.length || 0} records`);
-    
-    // Return the successful response
-    return { 
-      success: true, 
-      data: response.data.data || [],
-      pagination: response.data.pagination,
-      metadata: response.data.metadata
-    };
-
+  try {
+    const response = await axios.post<SuccessBody>(`${env.queryServerUrl}/query`, query, {
+      headers,
+      timeout: 30_000,
+      // Don't follow redirects: they could send the API key to another host.
+      maxRedirects: 0,
+      maxContentLength: 5 * 1024 * 1024,
+    });
+    const data = Array.isArray(response.data?.data) ? response.data.data : [];
+    return { success: true, data, metadata: response.data?.metadata };
   } catch (error) {
-    console.error('[Client] Error querying data:', error);
-    
-    // Handle Axios errors
     if (isAxiosError(error)) {
-      const responseData = error.response?.data || {};
-      const errorResponse: ErrorResponse = {
-        error: typeof responseData.error === 'string' 
-          ? responseData.error 
-          : 'API request failed',
-        details: responseData.details || error.message,
-        code: responseData.code || error.response?.status,
-        timestamp: responseData.timestamp || new Date().toISOString()
+      const status = error.response?.status;
+      const body = error.response?.data as Record<string, unknown> | undefined;
+      let message = 'The query server returned an error';
+      if (status === 401) message = 'The query server rejected the API key (set QUERY_API_KEY)';
+      else if (status === 422) message = 'The query server rejected the query as invalid';
+      else if (status === 413) message = 'The query was too large';
+      else if (!error.response) message = `Could not reach the query server at ${env.queryServerUrl}`;
+      return {
+        success: false,
+        error: { error: message, details: body?.detail ?? body?.error, code: status },
       };
-      
-      console.error('[Client] API Error:', errorResponse);
-      return { success: false, error: errorResponse };
     }
-    
-    // Handle other types of errors
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    console.error('[Client] Unexpected error:', errorMessage);
-    
     return {
       success: false,
-      error: {
-        error: 'Unexpected error occurred',
-        details: errorMessage,
-        timestamp: new Date().toISOString()
-      }
+      error: { error: 'Unexpected error', details: error instanceof Error ? error.message : String(error) },
     };
   }
 }

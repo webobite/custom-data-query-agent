@@ -1,0 +1,104 @@
+name: Deploy
+
+# Runs after CI passes on main, or by hand from the Actions tab.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deploys at once, and never cancel one half-way.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository }}/query-server
+
+jobs:
+  publish-image:
+    name: Publish container image to GHCR
+    # Only deploy commits that were pushed to main and passed CI.
+    # workflow_run from a fork pull request is excluded on purpose.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.tags }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,format=long,prefix=sha-
+            type=raw,value=latest
+      - uses: docker/build-push-action@v6
+        with:
+          context: mcp-server-python
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-render:
+    name: Deploy to Render
+    needs: publish-image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Add protection rules (for example a required reviewer) to this
+    # environment in Settings > Environments if you want a manual gate.
+    environment: production
+    steps:
+      - name: Trigger Render deploy hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "${RENDER_DEPLOY_HOOK_URL}" ]; then
+            echo "::notice::RENDER_DEPLOY_HOOK_URL is not set, so the Render deploy was skipped. The image is still published to GHCR."
+            exit 0
+          fi
+          curl --fail --silent --show-error --max-time 30 -X POST "${RENDER_DEPLOY_HOOK_URL}" -o /dev/null
+          echo "Render deploy triggered."
+      - name: Wait until the service is healthy
+        env:
+          SERVICE_URL: ${{ vars.RENDER_SERVICE_URL }}
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "${SERVICE_URL}" ] || [ -z "${RENDER_DEPLOY_HOOK_URL}" ]; then
+            echo "::notice::RENDER_SERVICE_URL variable or deploy hook not set, so the health check was skipped."
+            exit 0
+          fi
+          # Free Render services build from scratch, so allow up to 15 minutes.
+          sleep 60
+          for i in $(seq 1 56); do
+            if curl -fsS --max-time 20 "${SERVICE_URL%/}/health"; then
+              echo
+              echo "Service is healthy."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::Service did not become healthy in time. Check the Render dashboard and roll back if needed."
+          exit 1
