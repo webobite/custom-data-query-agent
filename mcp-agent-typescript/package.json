@@ -7,13 +7,21 @@
   },
   "scripts": {
     "build": "tsc",
+    "typecheck": "tsc --noEmit",
     "start": "node dist/index.js",
     "dev": "tsc --watch & NODE_ENV=development nodemon dist/index.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "tsc && node --test \"dist/**/*.test.js\""
   },
-  "keywords": ["ai", "nlp", "query", "typescript", "ollama", "llm"],
+  "keywords": [
+    "ai",
+    "nlp",
+    "query",
+    "typescript",
+    "ollama",
+    "llm"
+  ],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "description": "A natural language query interface for data using Ollama LLM",
   "devDependencies": {
     "@types/node": "^22.15.18",

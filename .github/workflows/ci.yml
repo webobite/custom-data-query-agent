@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: CI only needs to read the code.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (lint, test, audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mcp-server-python
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            mcp-server-python/requirements.txt
+            mcp-server-python/requirements-dev.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint
+        run: ruff check .
+      - name: Check formatting
+        run: ruff format --check .
+      - name: Run tests
+        run: pytest -q
+      - name: Audit dependencies for known vulnerabilities
+        run: pip-audit -r requirements.txt --strict
+
+  agent:
+    name: CLI agent (type-check, build, test, audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: mcp-agent-typescript
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: mcp-agent-typescript/package-lock.json
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Type-check
+        run: npm run typecheck
+      - name: Build
+        run: npm run build
+      - name: Run tests
+        run: npm test
+      - name: Audit dependencies for known vulnerabilities
+        run: npm audit --audit-level=high
+
+  container:
+    name: Container (build and smoke test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: backend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t query-server:ci mcp-server-python
+      - name: Smoke test the container
+        run: |
+          docker run -d --name query-server -p 8000:8000 -e API_KEY=ci-test-key query-server:ci
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8000/health
+          # Without the key the query endpoint must refuse.
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/query -H 'Content-Type: application/json' -d '{}')" = "401"
+          # With the key it must answer.
+          curl -fsS -X POST http://127.0.0.1:8000/query \
+            -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
+            -d '{"filters":{"department":"Engineering"},"limit":5}'
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs query-server || true

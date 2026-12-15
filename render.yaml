@@ -1,0 +1,22 @@
+# Render Blueprint for the query server (free plan).
+# Render > New > Blueprint > pick this repo. Auto-deploy is off because the
+# GitHub "Deploy" workflow triggers deploys only after CI passes.
+services:
+  - type: web
+    name: custom-data-query-server
+    runtime: docker
+    plan: free
+    rootDir: mcp-server-python
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    autoDeploy: false
+    healthCheckPath: /health
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: ALLOWED_ORIGINS
+        value: ""
+      - key: DOCS_ENABLED
+        value: "true"
+      - key: LOG_LEVEL
+        value: INFO
