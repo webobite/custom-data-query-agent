@@ -1,0 +1,92 @@
+//! The query service.
+//!
+//! Phase 0 serves the same data the Python server does: the sample CSV, loaded
+//! into an in-memory DuckDB database at startup. From Phase 1 it opens the
+//! DuckLake tables the lake writer commits, read-only, with the same API.
+//!
+//! Only the gateway calls this service. Every call must carry a signed
+//! internal token for the `query` audience.
+
+mod engine;
+mod grpc;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cdq_common::config::{env_or, env_parse};
+use cdq_common::internal_auth::InternalKey;
+use cdq_contracts::query::v1::query_service_server::QueryServiceServer;
+
+pub use engine::{Engine, QueryError};
+
+/// The gRPC audience the gateway signs tokens for.
+pub const AUDIENCE: &str = "query";
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// `QUERY_GRPC_ADDR`, default `0.0.0.0:50051`.
+    pub grpc_addr: String,
+    /// `DATA_FILE_PATH`, the CSV to serve until the lake arrives in Phase 1.
+    pub data_file: PathBuf,
+    /// `QUERY_MEMORY_LIMIT_MB`, DuckDB's memory cap, default 512.
+    pub memory_limit_mb: u32,
+    /// `QUERY_THREADS`, DuckDB worker threads, default 2.
+    pub threads: u32,
+    /// `QUERY_TIMEOUT_MS`, the longest one query may run, default 10000.
+    pub timeout_ms: u64,
+}
+
+impl Settings {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Ok(Self {
+            grpc_addr: env_or("QUERY_GRPC_ADDR", "0.0.0.0:50051"),
+            data_file: PathBuf::from(env_or(
+                "DATA_FILE_PATH",
+                "mcp-server-python/data/sample_data.csv",
+            )),
+            memory_limit_mb: env_parse("QUERY_MEMORY_LIMIT_MB", 512)?,
+            threads: env_parse("QUERY_THREADS", 2)?,
+            timeout_ms: env_parse("QUERY_TIMEOUT_MS", 10_000)?,
+        })
+    }
+}
+
+/// Loads the data and serves gRPC on `listener` until `shutdown` resolves.
+///
+/// If the data cannot be loaded, the service still starts and reports itself
+/// not ready, and every query fails with `UNAVAILABLE` (fail closed), as the
+/// Python server does.
+pub async fn serve(
+    settings: Settings,
+    key: InternalKey,
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let engine = match Engine::load(&settings) {
+        Ok(engine) => {
+            tracing::info!(records = engine.records(), "data loaded");
+            Some(Arc::new(engine))
+        }
+        Err(err) => {
+            // Log the cause without the full path, which may name the host's layout.
+            let name = settings
+                .data_file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            tracing::error!(file = %name, error = %format!("{err:#}"), "could not load data; reporting not ready");
+            None
+        }
+    };
+    let service = grpc::QueryGrpc::new(engine, settings.timeout_ms);
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    tonic::transport::Server::builder()
+        .add_service(QueryServiceServer::with_interceptor(
+            service,
+            key.interceptor(AUDIENCE),
+        ))
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await?;
+    Ok(())
+}

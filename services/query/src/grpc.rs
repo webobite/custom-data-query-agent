@@ -1,0 +1,296 @@
+//! gRPC handlers. Each request is checked again here, even though the
+//! gateway already checked it, so the service is safe if reached another way.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use cdq_common::Scope;
+use cdq_common::internal_auth::caller;
+use cdq_contracts::query::v1 as pb;
+use chrono::NaiveDate;
+use tonic::{Request, Response, Status};
+
+use crate::engine::{
+    DateRange, Engine, MAX_HOURS, MAX_LIMIT, MAX_OFFSET, MAX_TEXT_LEN, MAX_TEXT_VALUES,
+    NumberRange, Query, QueryError, SortField,
+};
+
+pub struct QueryGrpc {
+    engine: Option<Arc<Engine>>,
+    timeout: Duration,
+}
+
+impl QueryGrpc {
+    pub fn new(engine: Option<Arc<Engine>>, timeout_ms: u64) -> Self {
+        Self {
+            engine,
+            timeout: Duration::from_millis(timeout_ms.max(1)),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn engine(&self) -> Result<&Arc<Engine>, Status> {
+        self.engine
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("data is not available"))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::query_service_server::QueryService for QueryGrpc {
+    async fn run_query(
+        &self,
+        request: Request<pb::RunQueryRequest>,
+    ) -> Result<Response<pb::RunQueryResponse>, Status> {
+        caller(&request)?.require(Scope::Read)?;
+        let engine = self.engine()?;
+        let query = to_query(request.into_inner())?;
+        let (rows, total) = engine
+            .run(query, self.timeout)
+            .await
+            .map_err(|e| match e {
+                QueryError::Invalid(m) => Status::invalid_argument(m),
+                QueryError::Timeout => Status::deadline_exceeded("query timed out"),
+                QueryError::Internal(m) => {
+                    tracing::error!(error = %m, "query failed");
+                    Status::internal("query failed")
+                }
+            })?;
+        let rows_json =
+            serde_json::to_vec(&rows).map_err(|_| Status::internal("could not encode rows"))?;
+        tracing::info!(total, returned = rows.len(), "query served");
+        Ok(Response::new(pb::RunQueryResponse {
+            rows_json,
+            total_matches: total,
+        }))
+    }
+
+    async fn describe_table(
+        &self,
+        request: Request<pb::DescribeTableRequest>,
+    ) -> Result<Response<pb::DescribeTableResponse>, Status> {
+        caller(&request)?.require(Scope::Read)?;
+        let engine = self.engine()?.clone();
+        let d = tokio::task::spawn_blocking(move || engine.describe())
+            .await
+            .map_err(|_| Status::internal("describe failed"))?
+            .map_err(|e| {
+                tracing::error!(error = %e, "describe failed");
+                Status::internal("describe failed")
+            })?;
+        let values: HashMap<String, pb::StringList> = d
+            .values
+            .into_iter()
+            .map(|(k, v)| (k, pb::StringList { values: v }))
+            .collect();
+        Ok(Response::new(pb::DescribeTableResponse {
+            columns: d.columns,
+            records: d.records,
+            values,
+            join_date_min: d.join_date_range.as_ref().map(|r| r.0.clone()),
+            join_date_max: d.join_date_range.map(|r| r.1),
+            project_hours_min: d.project_hours_range.map(|r| r.0),
+            project_hours_max: d.project_hours_range.map(|r| r.1),
+        }))
+    }
+
+    async fn status(
+        &self,
+        request: Request<pb::StatusRequest>,
+    ) -> Result<Response<pb::StatusResponse>, Status> {
+        caller(&request)?;
+        Ok(Response::new(match &self.engine {
+            Some(e) => pb::StatusResponse {
+                ready: true,
+                records: e.records(),
+            },
+            None => pb::StatusResponse {
+                ready: false,
+                records: 0,
+            },
+        }))
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn text(field: &str, filter: Option<pb::TextFilter>) -> Result<Option<Vec<String>>, Status> {
+    let Some(filter) = filter else {
+        return Ok(None);
+    };
+    if filter.values.is_empty() || filter.values.len() > MAX_TEXT_VALUES {
+        return Err(Status::invalid_argument(format!(
+            "{field} needs 1 to {MAX_TEXT_VALUES} values"
+        )));
+    }
+    filter
+        .values
+        .into_iter()
+        .map(|v| clean_text(field, &v))
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+#[allow(clippy::result_large_err)]
+fn clean_text(field: &str, value: &str) -> Result<String, Status> {
+    let v = value.trim();
+    let len = v.chars().count();
+    if len == 0 || len > MAX_TEXT_LEN {
+        return Err(Status::invalid_argument(format!(
+            "{field} values must be 1 to {MAX_TEXT_LEN} characters"
+        )));
+    }
+    Ok(v.to_lowercase())
+}
+
+#[allow(clippy::result_large_err)]
+fn hours(field: &str, v: Option<f64>) -> Result<Option<f64>, Status> {
+    match v {
+        Some(x) if !x.is_finite() || x.abs() > MAX_HOURS => Err(Status::invalid_argument(
+            format!("{field} must be a number between -{MAX_HOURS} and {MAX_HOURS}"),
+        )),
+        other => Ok(other),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn date(field: &str, v: Option<String>) -> Result<Option<NaiveDate>, Status> {
+    v.map(|s| {
+        NaiveDate::parse_from_str(&s, "%Y-%m-%d")
+            .map_err(|_| Status::invalid_argument(format!("{field} must be a YYYY-MM-DD date")))
+    })
+    .transpose()
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn to_query(r: pb::RunQueryRequest) -> Result<Query, Status> {
+    if r.limit == 0 || r.limit > MAX_LIMIT {
+        return Err(Status::invalid_argument(format!(
+            "limit must be 1 to {MAX_LIMIT}"
+        )));
+    }
+    if r.offset > MAX_OFFSET {
+        return Err(Status::invalid_argument(format!(
+            "offset must be 0 to {MAX_OFFSET}"
+        )));
+    }
+    let mut query = Query {
+        limit: r.limit,
+        offset: r.offset,
+        ..Default::default()
+    };
+    if let Some(f) = r.filters {
+        for (name, filter) in [
+            ("name", f.name),
+            ("department", f.department),
+            ("role", f.role),
+            ("status", f.status),
+        ] {
+            if let Some(values) = text(name, filter)? {
+                query.text.push((name, values));
+            }
+        }
+    }
+    if let Some(ranges) = r.ranges {
+        if let Some(h) = ranges.project_hours {
+            query.project_hours = NumberRange {
+                gt: hours("gt", h.gt)?,
+                gte: hours("gte", h.gte)?,
+                lt: hours("lt", h.lt)?,
+                lte: hours("lte", h.lte)?,
+            };
+        }
+        if let Some(d) = ranges.join_date {
+            query.join_date = DateRange {
+                after: date("after", d.after)?,
+                before: date("before", d.before)?,
+                gte: date("gte", d.gte)?,
+                lte: date("lte", d.lte)?,
+            };
+        }
+    }
+    if let Some(s) = r.search {
+        query.search = Some(clean_text("search", &s)?);
+    }
+    if let Some(sort) = r.sort {
+        let field = match pb::SortField::try_from(sort.field) {
+            Ok(pb::SortField::Id) => SortField::Id,
+            Ok(pb::SortField::Name) => SortField::Name,
+            Ok(pb::SortField::Department) => SortField::Department,
+            Ok(pb::SortField::Role) => SortField::Role,
+            Ok(pb::SortField::Status) => SortField::Status,
+            Ok(pb::SortField::ProjectHours) => SortField::ProjectHours,
+            Ok(pb::SortField::JoinDate) => SortField::JoinDate,
+            _ => return Err(Status::invalid_argument("unknown sort field")),
+        };
+        let asc = !matches!(pb::SortOrder::try_from(sort.order), Ok(pb::SortOrder::Desc));
+        query.sort = Some((field, asc));
+    }
+    Ok(query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> pb::RunQueryRequest {
+        pb::RunQueryRequest {
+            limit: 20,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn limit_is_bounded() {
+        for limit in [0, 101, 10_000_000] {
+            let mut r = base();
+            r.limit = limit;
+            assert!(to_query(r).is_err());
+        }
+    }
+
+    #[test]
+    fn text_is_trimmed_and_lowered() {
+        let mut r = base();
+        r.filters = Some(pb::Filters {
+            department: Some(pb::TextFilter {
+                values: vec!["  Engineering ".into()],
+            }),
+            ..Default::default()
+        });
+        let q = to_query(r).unwrap();
+        assert_eq!(q.text, vec![("department", vec!["engineering".to_string()])]);
+    }
+
+    #[test]
+    fn unspecified_sort_field_is_refused() {
+        let mut r = base();
+        r.sort = Some(pb::Sort {
+            field: 0,
+            order: 0,
+        });
+        assert!(to_query(r).is_err());
+    }
+
+    #[test]
+    fn bad_dates_and_hours_are_refused() {
+        let mut r = base();
+        r.ranges = Some(pb::Ranges {
+            join_date: Some(pb::DateRange {
+                after: Some("2023-13-01".into()),
+                ..Default::default()
+            }),
+            project_hours: None,
+        });
+        assert!(to_query(r).is_err());
+        let mut r = base();
+        r.ranges = Some(pb::Ranges {
+            project_hours: Some(pb::NumberRange {
+                gt: Some(f64::NAN),
+                ..Default::default()
+            }),
+            join_date: None,
+        });
+        assert!(to_query(r).is_err());
+    }
+}

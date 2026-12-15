@@ -1,0 +1,218 @@
+//! The gateway: the only service reachable from outside.
+//!
+//! It checks API keys, scopes and rate limits, serves the HTTP API and calls
+//! the query and catalog services over gRPC with a short-lived signed token
+//! that names the tenant and the caller.
+
+mod auth;
+mod error;
+mod limits;
+mod model;
+mod pipelines;
+mod routes;
+pub mod settings;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::routing::{get, post};
+use cdq_common::AuthContext;
+use cdq_common::internal_auth::InternalKey;
+use cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient;
+use cdq_contracts::query::v1::query_service_client::QueryServiceClient;
+use http::{HeaderName, HeaderValue, Method};
+use sqlx::PgPool;
+use tonic::transport::{Channel, Endpoint};
+use tower_http::catch_panic::CatchPanicLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
+use tower_http::trace::TraceLayer;
+
+pub use auth::{NewKey, generate_key, split_key};
+pub use settings::Settings;
+
+use auth::Authenticator;
+use error::ApiError;
+use limits::Limiter;
+
+/// The gateway's Postgres schema and migrations.
+pub const SCHEMA: &str = "gateway";
+pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+pub struct AppState {
+    pub settings: Settings,
+    auth: Authenticator,
+    limiter: Limiter,
+    key: InternalKey,
+    query: QueryServiceClient<Channel>,
+    catalog: Option<CatalogServiceClient<Channel>>,
+    pool: Option<PgPool>,
+}
+
+impl AppState {
+    /// Builds an internal gRPC request with a signed token, a deadline and
+    /// the request id for tracing.
+    fn internal<T>(
+        &self,
+        message: T,
+        ctx: &AuthContext,
+        audience: &str,
+        request_id: Option<String>,
+    ) -> Result<tonic::Request<T>, ApiError> {
+        let mut request = tonic::Request::new(message);
+        request.set_timeout(Duration::from_millis(self.settings.grpc_timeout_ms));
+        if let Some(id) = request_id.and_then(|id| id.parse().ok()) {
+            request.metadata_mut().insert("x-request-id", id);
+        }
+        self.key
+            .attach(request, ctx, audience)
+            .map_err(|_| ApiError::Internal)
+    }
+
+    /// Records an admin action. Best effort: a failure is logged, not
+    /// returned, because the action itself already succeeded.
+    async fn audit(&self, ctx: &AuthContext, action: &str, target: Option<&str>, ip: Option<String>) {
+        tracing::info!(tenant = %ctx.tenant_id, actor = %ctx.subject, action, target, "audit");
+        if let Some(pool) = &self.pool {
+            let result = sqlx::query(
+                "INSERT INTO audit_log (tenant_id, actor, action, target, source_ip) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&ctx.tenant_id)
+            .bind(&ctx.subject)
+            .bind(action)
+            .bind(target)
+            .bind(ip)
+            .execute(pool)
+            .await;
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "could not write the audit log");
+            }
+        }
+    }
+}
+
+fn channel(url: &str, timeout_ms: u64) -> anyhow::Result<Channel> {
+    Ok(Endpoint::from_shared(url.to_string())?
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_millis(timeout_ms))
+        .tcp_nodelay(true)
+        .connect_lazy())
+}
+
+/// Opens the database (when set) and the service connections.
+pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result<Arc<AppState>> {
+    let pool = match &settings.database_url {
+        Some(url) => Some(
+            cdq_common::db::connect_and_migrate(url, SCHEMA, settings.db_max_connections, &MIGRATOR)
+                .await?,
+        ),
+        None => None,
+    };
+    let query = QueryServiceClient::new(channel(&settings.query_url, settings.grpc_timeout_ms)?);
+    let catalog = settings
+        .catalog_url
+        .as_deref()
+        .map(|url| channel(url, settings.grpc_timeout_ms).map(CatalogServiceClient::new))
+        .transpose()?;
+
+    let auth = Authenticator::new(&settings, pool.clone());
+    if !auth.keys_required() {
+        tracing::warn!("API_KEY and DATABASE_URL are not set: /query is open to anyone who can reach this server");
+    }
+    if settings.test_faults {
+        tracing::warn!("CDQ_ENABLE_TEST_FAULTS is on; never use this in production");
+    }
+    let limiter = Limiter::new(settings.rate_per_minute, settings.rate_burst, settings.trust_proxy_headers);
+    Ok(Arc::new(AppState {
+        settings,
+        auth,
+        limiter,
+        key,
+        query,
+        catalog,
+        pool,
+    }))
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let x_request_id = HeaderName::from_static("x-request-id");
+    let mut app = Router::new()
+        .route("/", get(routes::root))
+        .route("/health", get(routes::health))
+        .route("/ready", get(routes::ready))
+        .route("/query", post(routes::query))
+        .route("/schema", get(routes::schema))
+        .route("/v1/query", post(routes::query))
+        .route("/v1/schema", get(routes::schema))
+        .route("/v1/sources", post(routes::create_source))
+        .route("/v1/pipelines", post(routes::create_pipeline))
+        .route("/v1/pipelines/{pipeline_id}/runs", post(routes::request_run))
+        .route("/v1/runs/{run_id}", get(routes::get_run))
+        .fallback(routes::not_found)
+        .method_not_allowed_fallback(routes::method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), limits::rate_limit))
+        .layer(CatchPanicLayer::custom(|_: Box<dyn std::any::Any + Send>| {
+            tracing::error!("request handler panicked");
+            let mut response = error::panic_response();
+            limits::add_security_headers(&mut response);
+            response
+        }))
+        .layer(axum::middleware::from_fn(limits::body_limit_and_headers));
+
+    let origins: Vec<HeaderValue> = state
+        .settings
+        .allowed_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
+    if !origins.is_empty() {
+        app = app.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(origins))
+                .allow_methods([Method::GET, Method::POST])
+                .allow_headers([
+                    http::header::CONTENT_TYPE,
+                    http::header::AUTHORIZATION,
+                    HeaderName::from_static("x-api-key"),
+                ]),
+        );
+    }
+    app.layer(TraceLayer::new_for_http())
+        .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
+        .layer(SetRequestIdLayer::new(x_request_id, MakeRequestUuid))
+        .with_state(state)
+}
+
+/// Serves HTTP on `listener` until `shutdown` resolves.
+pub async fn serve(
+    settings: Settings,
+    key: InternalKey,
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let state = build_state(settings, key).await?;
+    let sweeper = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            sweeper.limiter.sweep();
+        }
+    });
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    Ok(())
+}
+
+/// Opens the database for the key commands.
+pub async fn open_database(settings: &Settings) -> anyhow::Result<PgPool> {
+    let url = settings
+        .database_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is not set; per-user keys need a database"))?;
+    cdq_common::db::connect_and_migrate(url, SCHEMA, settings.db_max_connections, &MIGRATOR).await
+}

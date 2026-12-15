@@ -1,0 +1,6 @@
+[package]
+name = "cdq-allinone"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
