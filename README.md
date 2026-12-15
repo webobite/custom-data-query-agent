@@ -81,6 +81,7 @@ A powerful TypeScript-based CLI application that allows querying data using natu
 
 4. **Useful commands**:
    - `help` - Show help information
+   - `next` (or `more`) - Show the next page of the last results
    - `exit` - Quit the application
 
 ## 📚 Query Examples
@@ -98,12 +99,12 @@ Here are some example queries you can try:
   ```
   > Show employees with 20-40 project hours
   > Find people with more than 30 project hours
-  > List employees with less than 10 project hours -- giving wrong result
+  > List employees with less than 10 project hours
   ```
 
 - Date ranges:
   ```
-  > Show employees who joined after January 2023 - giving wrong result
+  > Show employees who joined after January 2023
   > Find people who joined between 2022 and 2023
   ```
 
@@ -111,13 +112,18 @@ Here are some example queries you can try:
   ```
   > Show the top 5 employees by project hours
   > List employees sorted by name in descending order
-  > Show the 10 most recent hires -- # this is still giving error
+  > Show the 10 most recent hires
   ```
 
 - Combined queries:
   ```
   > Find active employees in Engineering with more than 20 project hours
-  > Show me managers in the Sales department who joined in the last year -- # this is still giving error
+  > Show me managers in the Sales department who joined in the last year
+  ```
+
+- Text search:
+  ```
+  > Anyone mentioning analytics
   ```
 
 ## 🧩 Project Structure
@@ -165,7 +171,8 @@ Everything is set with environment variables. Nothing secret lives in the code.
 
 ### Endpoints
 - `GET /health` reports `{"status":"ok","records":N}` (no key needed)
-- `POST /query` takes `{filters, ranges, sort, limit, offset}`; unknown fields are rejected with 422
+- `GET /schema` lists columns, known departments, statuses and roles, and the date and hours ranges. The CLI loads it at start-up and gives these values and today's date to the model, so "eng" maps to "Engineering" and "last year" resolves to a real date
+- `POST /query` takes `{filters, ranges, search, sort, limit, offset}`; unknown fields are rejected with 422. `search` matches text in name, department, role and status. The response's `metadata` has `total_matches` and `has_more`
 
 ## 🚢 CI/CD and deployment
 

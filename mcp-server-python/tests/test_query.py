@@ -145,3 +145,36 @@ def test_missing_data_file_fails_closed(monkeypatch, tmp_path):
     with TestClient(main.app) as c:
         assert c.get("/health").status_code == 503
         assert c.post("/query", json={}).status_code == 503
+
+
+def test_search_matches_any_text_column(client):
+    data = query(client, {"search": "develop", "limit": 100}).json()["data"]
+    assert data
+    assert all("develop" in row["role"].lower() for row in data)
+
+
+def test_search_is_literal(client):
+    response = query(client, {"search": ".*"})
+    assert response.status_code == 200
+    assert response.json()["data"] == []
+
+
+def test_has_more_and_offset(client):
+    first = query(client, {"limit": 5, "sort": {"field": "id"}}).json()
+    assert first["metadata"]["has_more"] is True
+    second = query(client, {"limit": 5, "offset": 5, "sort": {"field": "id"}}).json()
+    first_ids = {row["id"] for row in first["data"]}
+    assert not first_ids & {row["id"] for row in second["data"]}
+
+
+def test_schema_lists_known_values(client):
+    response = client.get("/schema")
+    assert response.status_code == 200
+    body = response.json()
+    assert "Engineering" in body["values"]["department"]
+    assert body["join_date_range"]["min"] <= body["join_date_range"]["max"]
+
+
+def test_schema_needs_api_key(secured_client):
+    assert secured_client.get("/schema").status_code == 401
+    assert secured_client.get("/schema", headers={"X-API-Key": "test-key"}).status_code == 200

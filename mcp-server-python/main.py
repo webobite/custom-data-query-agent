@@ -226,7 +226,7 @@ class Sort(StrictModel):
 class QueryRequest(StrictModel):
     filters: Filters = Field(default_factory=Filters)
     ranges: Ranges = Field(default_factory=Ranges)
-    # Accepted so older clients keep working; full-text search is not applied yet.
+    # Case-insensitive text search across name, department, role and status.
     search: ShortText | None = None
     sort: Sort | None = None
     limit: int = Field(default=DEFAULT_LIMIT, ge=1, le=MAX_LIMIT)
@@ -292,6 +292,45 @@ def _apply_ranges(result: pd.DataFrame, ranges: Ranges) -> pd.DataFrame:
     return result
 
 
+def _apply_search(result: pd.DataFrame, search: str | None) -> pd.DataFrame:
+    if not search:
+        return result
+    needle = search.lower()
+    mask = pd.Series(False, index=result.index)
+    for column in TEXT_COLUMNS:
+        if column in result.columns:
+            found = result[column].str.lower().str.contains(needle, regex=False, na=False)
+            mask |= found.astype(bool)
+    return result[mask]
+
+
+def describe_data(df: pd.DataFrame) -> dict[str, Any]:
+    """Columns and known values, so the CLI can ground the LLM in real data."""
+
+    def distinct(column: str) -> list[str]:
+        if column not in df.columns:
+            return []
+        values = df[column].dropna().astype(str).unique().tolist()
+        return sorted(values)[:50]
+
+    info: dict[str, Any] = {
+        "columns": df.columns.tolist(),
+        "records": len(df),
+        "values": {col: distinct(col) for col in ("department", "status", "role")},
+    }
+    if "join_date" in df.columns and df["join_date"].notna().any():
+        info["join_date_range"] = {
+            "min": df["join_date"].min().strftime("%Y-%m-%d"),
+            "max": df["join_date"].max().strftime("%Y-%m-%d"),
+        }
+    if "project_hours" in df.columns and df["project_hours"].notna().any():
+        info["project_hours_range"] = {
+            "min": float(df["project_hours"].min()),
+            "max": float(df["project_hours"].max()),
+        }
+    return info
+
+
 def run_query(df: pd.DataFrame, query: QueryRequest) -> tuple[list[dict[str, Any]], int]:
     """Apply the validated query and return (page of records, total matches).
 
@@ -300,6 +339,7 @@ def run_query(df: pd.DataFrame, query: QueryRequest) -> tuple[list[dict[str, Any
     """
     result = _apply_text_filters(df, query.filters)
     result = _apply_ranges(result, query.ranges)
+    result = _apply_search(result, query.search)
 
     if query.sort is not None and query.sort.field in result.columns:
         result = result.sort_values(
@@ -355,5 +395,11 @@ async def handle_query(
             "returned": len(records),
             "limit": query.limit,
             "offset": query.offset,
+            "has_more": query.offset + len(records) < total,
         },
     }
+
+
+@app.get("/schema", summary="Columns and known values", dependencies=[Depends(require_api_key)])
+async def schema(df: Annotated[pd.DataFrame, Depends(get_dataframe)]) -> dict[str, Any]:
+    return describe_data(df)

@@ -1,6 +1,7 @@
 import axios, { isAxiosError } from 'axios';
 import { env } from '../config/env.js';
 import type { StructuredQuery } from './queryValidator.js';
+import type { DataContext } from './promptBuilder.js';
 
 export interface DataRecord {
   id: number;
@@ -18,6 +19,7 @@ export interface QueryMetadata {
   returned?: number;
   limit?: number;
   offset?: number;
+  has_more?: boolean;
   [key: string]: unknown;
 }
 
@@ -36,13 +38,32 @@ interface SuccessBody {
   metadata?: QueryMetadata;
 }
 
+function authHeaders(): Record<string, string> {
+  return env.queryApiKey ? { 'X-API-Key': env.queryApiKey } : {};
+}
+
+/** Fetch column names and known values. Returns undefined if the server can't provide them. */
+export async function fetchDataContext(): Promise<DataContext | undefined> {
+  try {
+    const response = await axios.get<DataContext>(`${env.queryServerUrl}/schema`, {
+      headers: { Accept: 'application/json', ...authHeaders() },
+      timeout: 10_000,
+      maxRedirects: 0,
+      maxContentLength: 1024 * 1024,
+    });
+    return typeof response.data === 'object' && response.data !== null ? response.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Sends an already-validated query to the server. */
 export async function queryCustomData(query: StructuredQuery): Promise<QueryResult> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
   };
-  if (env.queryApiKey) headers['X-API-Key'] = env.queryApiKey;
+  Object.assign(headers, authHeaders());
 
   if (env.debug) console.debug('[client] request body:', JSON.stringify(query));
 
