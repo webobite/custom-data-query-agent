@@ -2,6 +2,7 @@ import axios from 'axios';
 import { env } from '../config/env.js';
 import { llmConfig } from '../config/llmConfig.js';
 import { cleanQuestion, extractJson, sanitizeQuery, type StructuredQuery } from './queryValidator.js';
+import { buildMessages, type DataContext } from './promptBuilder.js';
 
 interface OllamaMessage {
   role: 'system' | 'user' | 'assistant';
@@ -36,21 +37,14 @@ async function sendChatRequest(messages: OllamaMessage[]): Promise<string> {
  * Converts a natural language question into a validated structured query.
  * The model's output is never trusted: it is parsed, then sanitised against a whitelist.
  */
-export async function parseNaturalLanguageQuery(question: string): Promise<StructuredQuery> {
-  const cleaned = cleanQuestion(question);
-  if (!cleaned) throw new Error('The question is empty');
+export async function parseNaturalLanguageQuery(
+  question: string,
+  context?: DataContext,
+  today: Date = new Date(),
+): Promise<StructuredQuery> {
+  if (!cleanQuestion(question)) throw new Error('The question is empty');
 
-  const messages: OllamaMessage[] = [
-    {
-      role: 'system',
-      content: `${llmConfig.systemPrompt}\n\nSchema:\n${JSON.stringify(llmConfig.schema)}`,
-    },
-    {
-      // Neutralise tag look-alikes so the question can't close its own wrapper.
-      role: 'user',
-      content: llmConfig.userPrompt.replace('{query}', cleaned.replace(/[<>]/g, ' ')),
-    },
-  ];
+  const messages: OllamaMessage[] = buildMessages(question, context, today);
 
   if (env.debug) console.debug('[nlp] prompt:', JSON.stringify(messages, null, 2));
   const content = await sendChatRequest(messages);

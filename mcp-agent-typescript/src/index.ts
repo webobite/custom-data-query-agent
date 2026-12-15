@@ -1,7 +1,13 @@
 // src/index.ts
-import { queryCustomData, type DataRecord, type QueryMetadata } from './services/queryServiceClient.js';
+import {
+  fetchDataContext,
+  queryCustomData,
+  type DataRecord,
+  type QueryMetadata,
+} from './services/queryServiceClient.js';
+import type { DataContext } from './services/promptBuilder.js';
 import { parseNaturalLanguageQuery } from './services/nlpService.js';
-import { safeForTerminal } from './services/queryValidator.js';
+import { safeForTerminal, type StructuredQuery } from './services/queryValidator.js';
 import { env, insecureTransportWarning } from './config/env.js';
 import * as readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
@@ -9,13 +15,8 @@ import { table } from 'table';
 import chalk from 'chalk';
 
 // Create interface for command line input
-const rl = readline.createInterface({ 
-  input, 
-  output,
-  prompt: chalk.blue('> ')
-}) as readline.Interface & {
-  question(query: string): Promise<string>;
-};
+// Created in main(), after start-up work, so piped input isn't consumed early.
+let rl: readline.Interface;
 
 // ANSI color codes for consistent styling
 const colors = {
@@ -117,35 +118,61 @@ function displayResults(records: DataRecord[], metadata?: QueryMetadata) {
 /**
  * Processes a natural language query and displays the results
  */
+// State for paging through the last result set.
+let dataContext: DataContext | undefined;
+let lastQuery: StructuredQuery | undefined;
+let lastMetadata: QueryMetadata | undefined;
+
+async function runStructuredQuery(structured: StructuredQuery) {
+  console.log(colors.info('🚀 Executing query...'));
+  const startTime = Date.now();
+  const result = await queryCustomData(structured);
+  const queryTime = Date.now() - startTime;
+
+  if (!result.success) {
+    console.error(colors.error(`❌ Error: ${result.error.error}`));
+    if (result.error.details && env.debug) {
+      console.error(colors.muted('Details:'), safeForTerminal(result.error.details));
+    }
+    return;
+  }
+
+  lastQuery = structured;
+  lastMetadata = result.metadata;
+  console.log(colors.success(`\n✅ Query completed in ${queryTime}ms`));
+  displayResults(result.data, result.metadata);
+  if (result.metadata?.has_more) {
+    console.log(colors.muted(`Type ${colors.highlight('next')} to see more.`));
+  }
+}
+
+/** Fetch the next page of the last query. */
+async function showNextPage() {
+  if (!lastQuery || !lastMetadata?.has_more) {
+    console.log(colors.warning('\nThere are no more results to show.'));
+    return;
+  }
+  const offset = (lastQuery.offset ?? 0) + (lastMetadata.returned ?? lastQuery.limit);
+  try {
+    await runStructuredQuery({ ...lastQuery, offset });
+  } catch (error) {
+    console.error(colors.error('❌ Error:'), error instanceof Error ? error.message : 'Unknown error');
+  }
+}
+
 async function processQuery(query: string) {
   console.log(`\n${colors.info('📝')} Processing query: ${colors.highlight(`"${safeForTerminal(query)}"`)}`);
   
   try {
     // First, parse the natural language query
     console.log(colors.info('🤖 Converting to structured query...'));
-    const filters = await parseNaturalLanguageQuery(query);
-    
-    // Log the structured query for debugging
-    console.log(colors.muted('🔍 Generated query structure:'), JSON.stringify(filters));
-    
-    // Execute the query with the parsed filters
-    console.log(colors.info('🚀 Executing query...'));
-    const startTime = Date.now();
-    const result = await queryCustomData(filters);
-    const queryTime = Date.now() - startTime;
-    
-    if (!result.success) {
-      console.error(colors.error(`❌ Error: ${result.error.error}`));
-      if (result.error.details && env.debug) {
-        console.error(colors.muted('Details:'), safeForTerminal(result.error.details));
-      }
-      return;
-    }
-    
-    // Display results
-    console.log(colors.success(`\n✅ Query completed in ${queryTime}ms`));
-    displayResults(result.data, result.metadata);
-    
+    const structured = await parseNaturalLanguageQuery(query, dataContext);
+
+    // Show the structured query so the user can see how it was understood
+    console.log(colors.muted('🔍 Generated query structure:'), JSON.stringify(structured));
+
+    await runStructuredQuery(structured);
+
   } catch (error) {
     console.error(colors.error('❌ Error processing query:'), 
       error instanceof Error ? error.message : 'Unknown error');
@@ -170,6 +197,7 @@ ${colors.title('Natural Language Query Help')}
   console.log(`  • ${colors.highlight('Find people who joined after 2023')}`);
   console.log(`\nCommands:`);
   console.log(`  ${colors.highlight('help')} - Show this help`);
+  console.log(`  ${colors.highlight('next')} - Show the next page of the last results`);
   console.log(`  ${colors.highlight('exit')} - Exit the application\n`);
 }
 
@@ -183,6 +211,14 @@ async function main() {
   console.log(colors.muted('  Type your query or \'help\' for assistance\n'));
   const warning = insecureTransportWarning();
   if (warning) console.log(colors.warning(`⚠️  ${warning}\n`));
+
+  // Known departments, roles and dates help the model map words to real values.
+  dataContext = await fetchDataContext();
+  if (!dataContext) {
+    console.log(colors.muted('  (Could not load data hints from the server; queries still work.)\n'));
+  }
+
+  rl = readline.createInterface({ input, output, prompt: chalk.blue('> ') });
   
   // Start the REPL loop
   const askQuestion = async () => {
@@ -198,6 +234,8 @@ async function main() {
       
       if (query.toLowerCase() === 'help' || query === '?') {
         showHelp();
+      } else if (['next', 'more'].includes(query.toLowerCase())) {
+        await showNextPage();
       } else if (query) {
         await processQuery(query);
       }

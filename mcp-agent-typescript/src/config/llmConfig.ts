@@ -21,7 +21,19 @@ Example for "Show me active engineers":
 {"filters":{"status":"active","role":"engineer"}}
 
 Example for "Top 5 employees by project hours":
-{"sort":{"field":"project_hours","order":"desc"},"limit":5}`,
+{"sort":{"field":"project_hours","order":"desc"},"limit":5}
+
+Example for "People with less than 10 project hours":
+{"ranges":{"project_hours":{"lt":10}}}
+
+Example for "The 10 most recent hires":
+{"sort":{"field":"join_date","order":"desc"},"limit":10}
+
+Example for "Managers in Sales who joined in the last year" when today is 2026-12-15:
+{"filters":{"department":"Sales","role":"manager"},"ranges":{"join_date":{"after":"2025-12-15"}}}
+
+Example for "Anyone mentioning analytics":
+{"search":"analytics"}`,
 
   // User prompt template. The question is wrapped in tags so it reads as data.
   userPrompt: `Convert the question inside <question> tags into a JSON query.
@@ -65,6 +77,7 @@ Example for "Top 5 employees by project hours":
         },
         additionalProperties: false,
       },
+      search: { type: 'string', description: 'Case-insensitive text search across name, department, role and status' },
       sort: {
         type: 'object',
         properties: {
