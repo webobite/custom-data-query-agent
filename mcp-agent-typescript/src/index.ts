@@ -1,6 +1,8 @@
 // src/index.ts
-import { queryCustomData, type DataRecord } from './services/queryServiceClient.js';
+import { queryCustomData, type DataRecord, type QueryMetadata } from './services/queryServiceClient.js';
 import { parseNaturalLanguageQuery } from './services/nlpService.js';
+import { safeForTerminal } from './services/queryValidator.js';
+import { env, insecureTransportWarning } from './config/env.js';
 import * as readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { table } from 'table';
@@ -45,7 +47,7 @@ function formatRecord(record: DataRecord): Record<string, unknown> {
 /**
  * Displays query results in a formatted table
  */
-function displayResults(records: DataRecord[], pagination?: { total: number; page: number; page_size: number }) {
+function displayResults(records: DataRecord[], metadata?: QueryMetadata) {
   if (records.length === 0) {
     console.log(colors.warning('\nNo matching records found.'));
     return;
@@ -68,8 +70,9 @@ function displayResults(records: DataRecord[], pagination?: { total: number; pag
     headers.map(h => colors.highlight(h)), // Header row
     ...formattedRecords.map(record => 
       headers.map(header => {
-        const value = record[header] ?? 'N/A';
-        return typeof value === 'string' ? value : JSON.stringify(value);
+        // Data comes from the server: strip control characters so a value
+        // can't inject terminal escape sequences.
+        return safeForTerminal(record[header] ?? 'N/A');
       })
     )
   ];
@@ -103,14 +106,9 @@ function displayResults(records: DataRecord[], pagination?: { total: number; pag
   
   console.log('\n' + table(tableData, tableConfig));
   
-  // Show pagination info if available
-  if (pagination) {
-    const { total, page, page_size } = pagination;
-    const totalPages = Math.ceil(total / page_size);
-    console.log(colors.muted(
-      `\nShowing page ${page} of ${totalPages} ` +
-      `(${records.length} of ${total} total records)`
-    ));
+  const total = metadata?.total_matches;
+  if (typeof total === 'number' && total > records.length) {
+    console.log(colors.muted(`\nShowing ${records.length} of ${total} matching records`));
   } else {
     console.log(colors.muted(`\nFound ${records.length} records`));
   }
@@ -120,7 +118,7 @@ function displayResults(records: DataRecord[], pagination?: { total: number; pag
  * Processes a natural language query and displays the results
  */
 async function processQuery(query: string) {
-  console.log(`\n${colors.info('📝')} Processing query: ${colors.highlight(`"${query}"`)}`);
+  console.log(`\n${colors.info('📝')} Processing query: ${colors.highlight(`"${safeForTerminal(query)}"`)}`);
   
   try {
     // First, parse the natural language query
@@ -128,9 +126,7 @@ async function processQuery(query: string) {
     const filters = await parseNaturalLanguageQuery(query);
     
     // Log the structured query for debugging
-    console.log(colors.muted('🔍 Generated query structure:'), 
-      JSON.stringify(filters, null, 2)
-    );
+    console.log(colors.muted('🔍 Generated query structure:'), JSON.stringify(filters));
     
     // Execute the query with the parsed filters
     console.log(colors.info('🚀 Executing query...'));
@@ -140,27 +136,20 @@ async function processQuery(query: string) {
     
     if (!result.success) {
       console.error(colors.error(`❌ Error: ${result.error.error}`));
-      if (result.error.details) {
-        console.error(colors.muted('Details:'), result.error.details);
+      if (result.error.details && env.debug) {
+        console.error(colors.muted('Details:'), safeForTerminal(result.error.details));
       }
       return;
     }
     
     // Display results
     console.log(colors.success(`\n✅ Query completed in ${queryTime}ms`));
-    displayResults(result.data, result.pagination);
-    
-    // Show metadata if available
-    if (result.metadata) {
-      console.log(colors.muted('\nQuery metadata:'), 
-        JSON.stringify(result.metadata, null, 2)
-      );
-    }
+    displayResults(result.data, result.metadata);
     
   } catch (error) {
     console.error(colors.error('❌ Error processing query:'), 
       error instanceof Error ? error.message : 'Unknown error');
-    if (process.env.NODE_ENV === 'development') {
+    if (env.debug) {
       console.error(colors.muted('Stack trace:'), error);
     }
   }
@@ -192,6 +181,8 @@ async function main() {
   console.clear();
   console.log(colors.title('\n🤖 Natural Language Query Interface'));
   console.log(colors.muted('  Type your query or \'help\' for assistance\n'));
+  const warning = insecureTransportWarning();
+  if (warning) console.log(colors.warning(`⚠️  ${warning}\n`));
   
   // Start the REPL loop
   const askQuestion = async () => {
