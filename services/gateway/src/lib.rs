@@ -74,7 +74,13 @@ impl AppState {
 
     /// Records an admin action. Best effort: a failure is logged, not
     /// returned, because the action itself already succeeded.
-    async fn audit(&self, ctx: &AuthContext, action: &str, target: Option<&str>, ip: Option<String>) {
+    async fn audit(
+        &self,
+        ctx: &AuthContext,
+        action: &str,
+        target: Option<&str>,
+        ip: Option<String>,
+    ) {
         tracing::info!(tenant = %ctx.tenant_id, actor = %ctx.subject, action, target, "audit");
         if let Some(pool) = &self.pool {
             let result = sqlx::query(
@@ -107,8 +113,13 @@ fn channel(url: &str, timeout_ms: u64) -> anyhow::Result<Channel> {
 pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result<Arc<AppState>> {
     let pool = match &settings.database_url {
         Some(url) => Some(
-            cdq_common::db::connect_and_migrate(url, SCHEMA, settings.db_max_connections, &MIGRATOR)
-                .await?,
+            cdq_common::db::connect_and_migrate(
+                url,
+                SCHEMA,
+                settings.db_max_connections,
+                &MIGRATOR,
+            )
+            .await?,
         ),
         None => None,
     };
@@ -121,12 +132,18 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
 
     let auth = Authenticator::new(&settings, pool.clone());
     if !auth.keys_required() {
-        tracing::warn!("API_KEY and DATABASE_URL are not set: /query is open to anyone who can reach this server");
+        tracing::warn!(
+            "API_KEY and DATABASE_URL are not set: /query is open to anyone who can reach this server"
+        );
     }
     if settings.test_faults {
         tracing::warn!("CDQ_ENABLE_TEST_FAULTS is on; never use this in production");
     }
-    let limiter = Limiter::new(settings.rate_per_minute, settings.rate_burst, settings.trust_proxy_headers);
+    let limiter = Limiter::new(
+        settings.rate_per_minute,
+        settings.rate_burst,
+        settings.trust_proxy_headers,
+    );
     Ok(Arc::new(AppState {
         settings,
         auth,
@@ -150,17 +167,25 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/schema", get(routes::schema))
         .route("/v1/sources", post(routes::create_source))
         .route("/v1/pipelines", post(routes::create_pipeline))
-        .route("/v1/pipelines/{pipeline_id}/runs", post(routes::request_run))
+        .route(
+            "/v1/pipelines/{pipeline_id}/runs",
+            post(routes::request_run),
+        )
         .route("/v1/runs/{run_id}", get(routes::get_run))
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
-        .layer(axum::middleware::from_fn_with_state(state.clone(), limits::rate_limit))
-        .layer(CatchPanicLayer::custom(|_: Box<dyn std::any::Any + Send>| {
-            tracing::error!("request handler panicked");
-            let mut response = error::panic_response();
-            limits::add_security_headers(&mut response);
-            response
-        }))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            limits::rate_limit,
+        ))
+        .layer(CatchPanicLayer::custom(
+            |_: Box<dyn std::any::Any + Send>| {
+                tracing::error!("request handler panicked");
+                let mut response = error::panic_response();
+                limits::add_security_headers(&mut response);
+                response
+            },
+        ))
         .layer(axum::middleware::from_fn(limits::body_limit_and_headers));
 
     let origins: Vec<HeaderValue> = state
@@ -204,7 +229,9 @@ pub async fn serve(
         }
     });
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
 }
 

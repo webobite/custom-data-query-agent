@@ -169,9 +169,8 @@ impl Engine {
             "CREATE TABLE {TABLE} AS SELECT row_number() OVER () AS {ROW}, {} FROM raw; DROP TABLE raw;",
             select.join(", ")
         ))?;
-        let records: i64 = conn.query_row(&format!("SELECT count(*) FROM {TABLE}"), [], |r| {
-            r.get(0)
-        })?;
+        let records: i64 =
+            conn.query_row(&format!("SELECT count(*) FROM {TABLE}"), [], |r| r.get(0))?;
 
         // From here on the database cannot read or write files, and the
         // settings cannot be changed by any later statement.
@@ -268,7 +267,12 @@ impl Engine {
         }
         if self.has("join_date") {
             let d = &q.join_date;
-            for (op, value) in [(">", d.after), (">=", d.gte), ("<", d.before), ("<=", d.lte)] {
+            for (op, value) in [
+                (">", d.after),
+                (">=", d.gte),
+                ("<", d.before),
+                ("<=", d.lte),
+            ] {
                 if let Some(v) = value {
                     params.push(Value::Text(v.format("%Y-%m-%d").to_string()));
                     clauses.push(format!("join_date {op} CAST(? AS DATE)"));

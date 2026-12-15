@@ -183,12 +183,8 @@ impl InternalKey {
             exp: now + TOKEN_TTL_SECS,
         };
         // Encoding with an HMAC key cannot fail for these claims.
-        encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &self.encoding,
-        )
-        .expect("HS256 signing never fails")
+        encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
+            .expect("HS256 signing never fails")
     }
 
     /// Checks a token's signature, issuer, audience and expiry.

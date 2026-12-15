@@ -1,0 +1,7 @@
+target/
+.git/
+**/node_modules/
+mcp-agent-typescript/
+parity/tests/
+**/__pycache__/
+.env

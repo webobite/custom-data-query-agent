@@ -36,7 +36,12 @@ async fn harness(api_key: Option<&str>, burst: u32) -> Harness {
         threads: 1,
         timeout_ms: 5_000,
     };
-    tokio::spawn(cdq_query::serve(query_settings, key.clone(), listener, std::future::pending()));
+    tokio::spawn(cdq_query::serve(
+        query_settings,
+        key.clone(),
+        listener,
+        std::future::pending(),
+    ));
 
     let settings = Settings {
         bind: "127.0.0.1:0".into(),
@@ -98,7 +103,8 @@ async fn health_query_and_schema() {
     let h = harness(None, 100).await;
     wait_ready(&h.app).await;
 
-    let (status, headers, body) = send(&h.app, Request::get("/health").body(Body::empty()).unwrap()).await;
+    let (status, headers, body) =
+        send(&h.app, Request::get("/health").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!({"status": "ok", "records": 3}));
     assert_eq!(headers["x-content-type-options"], "nosniff");
@@ -113,7 +119,8 @@ async fn health_query_and_schema() {
     assert_eq!(body["data"][1]["project_hours"], Value::Null);
     assert_eq!(body["data"][0]["join_date"], "2021-03-15");
 
-    let (status, _, body) = send(&h.app, Request::get("/schema").body(Body::empty()).unwrap()).await;
+    let (status, _, body) =
+        send(&h.app, Request::get("/schema").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["records"], 3);
     assert_eq!(body["project_hours_range"]["max"], json!(120.5));
@@ -125,17 +132,37 @@ async fn keys_limits_and_errors() {
     let h = harness(Some("test-key"), 100).await;
     wait_ready(&h.app).await;
 
-    assert_eq!(send(&h.app, post("/query", &json!({}), None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(&h.app, post("/query", &json!({}), None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
     let (status, _, body) = send(&h.app, post("/query", &json!({}), Some("wrong"))).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body, json!({"detail": "Invalid API key"}));
-    assert_eq!(send(&h.app, post("/query", &json!({}), Some("test-key"))).await.0, StatusCode::OK);
+    assert_eq!(
+        send(&h.app, post("/query", &json!({}), Some("test-key")))
+            .await
+            .0,
+        StatusCode::OK
+    );
 
     // The legacy key carries only `read`, so pipeline routes refuse it.
-    let (status, _, _) = send(&h.app, post("/v1/sources", &json!({"name": "x", "kind": "file"}), Some("test-key"))).await;
+    let (status, _, _) = send(
+        &h.app,
+        post(
+            "/v1/sources",
+            &json!({"name": "x", "kind": "file"}),
+            Some("test-key"),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let (status, _, body) = send(&h.app, post("/query", &json!({"limit": 1000}), Some("test-key"))).await;
+    let (status, _, body) = send(
+        &h.app,
+        post("/query", &json!({"limit": 1000}), Some("test-key")),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(body["detail"][0]["loc"], json!(["body", "limit"]));
 
@@ -177,7 +204,10 @@ async fn rate_limit_answers_429() {
         codes.push(send(&h.app, post("/query", &json!({}), Some("k"))).await);
     }
     assert_eq!(codes[0].0, StatusCode::OK);
-    let limited = codes.iter().find(|c| c.0 == StatusCode::TOO_MANY_REQUESTS).expect("a 429");
+    let limited = codes
+        .iter()
+        .find(|c| c.0 == StatusCode::TOO_MANY_REQUESTS)
+        .expect("a 429");
     assert!(limited.1.contains_key("retry-after"));
 }
 
@@ -193,7 +223,12 @@ async fn missing_data_fails_closed() {
         threads: 1,
         timeout_ms: 5_000,
     };
-    tokio::spawn(cdq_query::serve(settings, key.clone(), listener, std::future::pending()));
+    tokio::spawn(cdq_query::serve(
+        settings,
+        key.clone(),
+        listener,
+        std::future::pending(),
+    ));
     let mut s = harness(None, 100).await;
     // Point a fresh gateway at the empty query service.
     let gw = Settings {
@@ -202,7 +237,8 @@ async fn missing_data_fails_closed() {
     };
     s.app = cdq_gateway::router(cdq_gateway::build_state(gw, key).await.unwrap());
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let (status, _, body) = send(&s.app, Request::get("/health").body(Body::empty()).unwrap()).await;
+    let (status, _, body) =
+        send(&s.app, Request::get("/health").body(Body::empty()).unwrap()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body, json!({"status": "unhealthy"}));
     let (status, _, body) = send(&s.app, post("/query", &json!({}), None)).await;

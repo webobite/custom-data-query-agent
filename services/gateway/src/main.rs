@@ -107,10 +107,12 @@ async fn keys(settings: Settings, cmd: KeysCommand) -> anyhow::Result<()> {
             let new_key = cdq_gateway::generate_key()?;
 
             let mut tx = pool.begin().await?;
-            sqlx::query("INSERT INTO tenants (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING")
-                .bind(&tenant)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "INSERT INTO tenants (id, name) VALUES ($1, $1) ON CONFLICT (id) DO NOTHING",
+            )
+            .bind(&tenant)
+            .execute(&mut *tx)
+            .await?;
             let (user_id,): (uuid::Uuid,) = sqlx::query_as(
                 "INSERT INTO users (id, tenant_id, name) VALUES ($1, $2, $3) \
                  ON CONFLICT (tenant_id, name) DO UPDATE SET name = EXCLUDED.name \
@@ -145,24 +147,29 @@ async fn keys(settings: Settings, cmd: KeysCommand) -> anyhow::Result<()> {
             println!("{}", new_key.key);
         }
         KeysCommand::List { tenant } => {
-            let rows: Vec<(String, String, String, String, Vec<String>, String, Option<String>)> =
-                sqlx::query_as(
-                    "SELECT k.key_id, k.tenant_id, u.name, k.label, k.scopes, \
+            let rows: Vec<KeyRow> = sqlx::query_as(
+                "SELECT k.key_id, k.tenant_id, u.name, k.label, k.scopes, \
                             to_char(k.created_at, 'YYYY-MM-DD HH24:MI'), \
                             to_char(k.revoked_at, 'YYYY-MM-DD HH24:MI') \
                      FROM api_keys k JOIN users u ON u.id = k.user_id \
                      WHERE $1::text IS NULL OR k.tenant_id = $1 \
                      ORDER BY k.created_at",
-                )
-                .bind(tenant)
-                .fetch_all(&pool)
-                .await?;
-            println!("KEY ID        TENANT          USER            SCOPES          CREATED           STATE    LABEL");
+            )
+            .bind(tenant)
+            .fetch_all(&pool)
+            .await?;
+            println!(
+                "KEY ID        TENANT          USER            SCOPES          CREATED           STATE    LABEL"
+            );
             for (id, tenant, user, label, scopes, created, revoked) in rows {
                 println!(
                     "{id:<13} {tenant:<15} {user:<15} {:<15} {created:<17} {:<8} {label}",
                     scopes.join(","),
-                    if revoked.is_some() { "revoked" } else { "active" }
+                    if revoked.is_some() {
+                        "revoked"
+                    } else {
+                        "active"
+                    }
                 );
             }
         }
@@ -185,6 +192,17 @@ async fn keys(settings: Settings, cmd: KeysCommand) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// key id, tenant, user, label, scopes, created, revoked.
+type KeyRow = (
+    String,
+    String,
+    String,
+    String,
+    Vec<String>,
+    String,
+    Option<String>,
+);
 
 async fn audit(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

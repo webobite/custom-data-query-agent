@@ -22,7 +22,11 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024;
 /// the same security headers the Python server sent.
 pub async fn body_limit_and_headers(request: Request, next: Next) -> Response {
     if let Some(value) = request.headers().get(header::CONTENT_LENGTH) {
-        match value.to_str().ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        match value
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
             None => return ApiError::BadRequest("Invalid Content-Length header").into_response(),
             Some(n) if n > MAX_BODY_BYTES as u64 => {
                 return ApiError::PayloadTooLarge.into_response();
@@ -84,7 +88,11 @@ impl Limiter {
             let digest = Sha256::digest(key);
             return format!("k:{}", hex::encode(&digest[..12]));
         }
-        format!("ip:{}", self.client_ip(request).map_or_else(|| "unknown".into(), |ip| ip.to_string()))
+        format!(
+            "ip:{}",
+            self.client_ip(request)
+                .map_or_else(|| "unknown".into(), |ip| ip.to_string())
+        )
     }
 
     fn client_ip(&self, request: &Request) -> Option<IpAddr> {

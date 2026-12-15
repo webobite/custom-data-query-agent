@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
-use argon2::Argon2;
 use cdq_common::{AuthContext, Scope};
 use http::HeaderMap;
 use rand::RngCore;
@@ -189,7 +189,9 @@ pub fn split_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix(KEY_PREFIX)?;
     let (id, secret) = rest.split_once('_')?;
     let ok = id.len() == KEY_ID_HEX
-        && id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         && secret.len() >= 32
         && secret.bytes().all(|b| b.is_ascii_hexdigit());
     ok.then_some((id, secret))
@@ -222,7 +224,11 @@ fn hash_key(key: &str) -> anyhow::Result<String> {
 
 fn verify_hash(key: &str, hash: &str) -> bool {
     PasswordHash::new(hash)
-        .map(|parsed| Argon2::default().verify_password(key.as_bytes(), &parsed).is_ok())
+        .map(|parsed| {
+            Argon2::default()
+                .verify_password(key.as_bytes(), &parsed)
+                .is_ok()
+        })
         .unwrap_or(false)
 }
 

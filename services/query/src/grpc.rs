@@ -46,17 +46,14 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         caller(&request)?.require(Scope::Read)?;
         let engine = self.engine()?;
         let query = to_query(request.into_inner())?;
-        let (rows, total) = engine
-            .run(query, self.timeout)
-            .await
-            .map_err(|e| match e {
-                QueryError::Invalid(m) => Status::invalid_argument(m),
-                QueryError::Timeout => Status::deadline_exceeded("query timed out"),
-                QueryError::Internal(m) => {
-                    tracing::error!(error = %m, "query failed");
-                    Status::internal("query failed")
-                }
-            })?;
+        let (rows, total) = engine.run(query, self.timeout).await.map_err(|e| match e {
+            QueryError::Invalid(m) => Status::invalid_argument(m),
+            QueryError::Timeout => Status::deadline_exceeded("query timed out"),
+            QueryError::Internal(m) => {
+                tracing::error!(error = %m, "query failed");
+                Status::internal("query failed")
+            }
+        })?;
         let rows_json =
             serde_json::to_vec(&rows).map_err(|_| Status::internal("could not encode rows"))?;
         tracing::info!(total, returned = rows.len(), "query served");
@@ -146,9 +143,9 @@ fn clean_text(field: &str, value: &str) -> Result<String, Status> {
 #[allow(clippy::result_large_err)]
 fn hours(field: &str, v: Option<f64>) -> Result<Option<f64>, Status> {
     match v {
-        Some(x) if !x.is_finite() || x.abs() > MAX_HOURS => Err(Status::invalid_argument(
-            format!("{field} must be a number between -{MAX_HOURS} and {MAX_HOURS}"),
-        )),
+        Some(x) if !x.is_finite() || x.abs() > MAX_HOURS => Err(Status::invalid_argument(format!(
+            "{field} must be a number between -{MAX_HOURS} and {MAX_HOURS}"
+        ))),
         other => Ok(other),
     }
 }
@@ -259,16 +256,16 @@ mod tests {
             ..Default::default()
         });
         let q = to_query(r).unwrap();
-        assert_eq!(q.text, vec![("department", vec!["engineering".to_string()])]);
+        assert_eq!(
+            q.text,
+            vec![("department", vec!["engineering".to_string()])]
+        );
     }
 
     #[test]
     fn unspecified_sort_field_is_refused() {
         let mut r = base();
-        r.sort = Some(pb::Sort {
-            field: 0,
-            order: 0,
-        });
+        r.sort = Some(pb::Sort { field: 0, order: 0 });
         assert!(to_query(r).is_err());
     }
 

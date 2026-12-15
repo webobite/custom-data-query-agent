@@ -92,6 +92,9 @@ pub fn subject(stage: &str, tenant_id: &str) -> String {
 mod tests {
     #[test]
     fn subject_names_stage_and_tenant() {
-        assert_eq!(super::subject("run.requested", "acme"), "run.requested.acme");
+        assert_eq!(
+            super::subject("run.requested", "acme"),
+            "run.requested.acme"
+        );
     }
 }

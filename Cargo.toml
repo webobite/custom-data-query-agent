@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.94"
 license = "MIT"
 repository = "https://github.com/webobite/custom-data-query-agent"
 publish = false
@@ -83,3 +83,11 @@ all = { level = "warn", priority = -1 }
 codegen-units = 4
 lto = "thin"
 strip = "symbols"
+
+# DuckDB's bundled C++ build is large; full debug info for dependencies
+# multiplies the build folder (and CI cache) many times over.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

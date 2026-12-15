@@ -42,7 +42,11 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             Ok(pb::SourceKind::S3) => "s3",
             Ok(pb::SourceKind::Postgres) => "postgres",
             Ok(pb::SourceKind::Rest) => "rest",
-            _ => return Err(Status::invalid_argument("kind must be file, s3, postgres or rest")),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "kind must be file, s3, postgres or rest",
+                ));
+            }
         };
         let settings_json = if r.settings_json.trim().is_empty() {
             "{}".to_string()
@@ -93,7 +97,11 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             Ok(pb::WriteMode::Append) => "append",
             Ok(pb::WriteMode::Merge) => "merge",
             Ok(pb::WriteMode::Replace) => "replace",
-            _ => return Err(Status::invalid_argument("write_mode must be append, merge or replace")),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "write_mode must be append, merge or replace",
+                ));
+            }
         };
         let primary_key = r
             .primary_key
@@ -101,14 +109,19 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             .map(|c| check_ident("primary_key", c))
             .collect::<Result<Vec<_>, _>>()?;
         if write_mode == "merge" && primary_key.is_empty() {
-            return Err(Status::invalid_argument("a merge pipeline needs a primary key"));
+            return Err(Status::invalid_argument(
+                "a merge pipeline needs a primary key",
+            ));
         }
         let cursor = r
             .cursor_column
             .as_deref()
             .map(|c| check_ident("cursor_column", c))
             .transpose()?;
-        let schedule = r.schedule.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let schedule = r
+            .schedule
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         if schedule.as_ref().is_some_and(|s| s.len() > 100) {
             return Err(Status::invalid_argument("schedule is too long"));
         }
@@ -177,15 +190,14 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         };
 
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let version: i32 = sqlx::query_scalar(
-            "SELECT version FROM pipelines WHERE id = $1 AND tenant_id = $2",
-        )
-        .bind(pipeline_id)
-        .bind(&who.tenant_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| Status::not_found("pipeline not found"))?;
+        let version: i32 =
+            sqlx::query_scalar("SELECT version FROM pipelines WHERE id = $1 AND tenant_id = $2")
+                .bind(pipeline_id)
+                .bind(&who.tenant_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_error)?
+                .ok_or_else(|| Status::not_found("pipeline not found"))?;
 
         let run_id = Uuid::now_v7();
         let requested_at: DateTime<Utc> = sqlx::query_scalar(
@@ -296,7 +308,8 @@ fn timestamp(t: DateTime<Utc>) -> prost_types::Timestamp {
 
 #[allow(clippy::result_large_err)]
 fn parse_id(field: &str, value: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(value.trim()).map_err(|_| Status::invalid_argument(format!("{field} is not a valid id")))
+    Uuid::parse_str(value.trim())
+        .map_err(|_| Status::invalid_argument(format!("{field} is not a valid id")))
 }
 
 /// Names: 1 to 100 characters of letters, digits, spaces, dashes, dots and underscores.
@@ -305,8 +318,7 @@ fn check_name(field: &str, value: &str) -> Result<String, Status> {
     let v = value.trim();
     let ok = !v.is_empty()
         && v.chars().count() <= 100
-        && v
-            .chars()
+        && v.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'));
     if ok {
         Ok(v.to_string())

@@ -557,6 +557,15 @@ dependencies = [
 [[package]]
 name = "cdq-allinone"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cdq-catalog",
+ "cdq-common",
+ "cdq-gateway",
+ "cdq-query",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "cdq-catalog"

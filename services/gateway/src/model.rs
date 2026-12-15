@@ -228,7 +228,11 @@ fn short_text(s: &str) -> Option<String> {
     (1..=MAX_TEXT).contains(&n).then(|| t.to_string())
 }
 
-fn text(errors: &mut Vec<FieldError>, field: &str, f: Option<TextFilter>) -> Option<pb::TextFilter> {
+fn text(
+    errors: &mut Vec<FieldError>,
+    field: &str,
+    f: Option<TextFilter>,
+) -> Option<pb::TextFilter> {
     let raw = match f? {
         TextFilter::One(s) => vec![s],
         TextFilter::Many(v) => v,
@@ -330,7 +334,10 @@ mod tests {
     #[test]
     fn text_is_trimmed_and_bounded() {
         let q = parse(r#"{"filters": {"department": ["  HR ", "Sales"]}}"#).unwrap();
-        assert_eq!(q.filters.unwrap().department.unwrap().values, vec!["HR", "Sales"]);
+        assert_eq!(
+            q.filters.unwrap().department.unwrap().values,
+            vec!["HR", "Sales"]
+        );
         assert!(parse(r#"{"filters": {"name": "   "}}"#).is_err());
         let long = "x".repeat(101);
         assert!(parse(&format!(r#"{{"search": "{long}"}}"#)).is_err());

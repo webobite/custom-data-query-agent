@@ -20,7 +20,9 @@ impl FromStr for TenancyMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "single" | "single-team" | "single_team" => Ok(Self::Single),
             "multi" | "multi-tenant" | "multi_tenant" => Ok(Self::Multi),
-            other => Err(format!("unknown tenancy mode {other:?}; use single or multi")),
+            other => Err(format!(
+                "unknown tenancy mode {other:?}; use single or multi"
+            )),
         }
     }
 }
@@ -73,8 +75,14 @@ mod tests {
 
     #[test]
     fn parses_modes() {
-        assert_eq!("single".parse::<TenancyMode>().unwrap(), TenancyMode::Single);
-        assert_eq!("Multi-Tenant".parse::<TenancyMode>().unwrap(), TenancyMode::Multi);
+        assert_eq!(
+            "single".parse::<TenancyMode>().unwrap(),
+            TenancyMode::Single
+        );
+        assert_eq!(
+            "Multi-Tenant".parse::<TenancyMode>().unwrap(),
+            TenancyMode::Multi
+        );
         assert!("both".parse::<TenancyMode>().is_err());
     }
 

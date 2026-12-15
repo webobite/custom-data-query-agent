@@ -50,12 +50,14 @@ pub enum ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
-            ApiError::Validation(errors) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, json!({ "detail": errors }))
-            }
-            ApiError::Unauthorized => {
-                (StatusCode::UNAUTHORIZED, json!({ "detail": "Invalid API key" }))
-            }
+            ApiError::Validation(errors) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "detail": errors }),
+            ),
+            ApiError::Unauthorized => (
+                StatusCode::UNAUTHORIZED,
+                json!({ "detail": "Invalid API key" }),
+            ),
             ApiError::Forbidden => (
                 StatusCode::FORBIDDEN,
                 json!({ "detail": "This key does not have the scope for this action" }),

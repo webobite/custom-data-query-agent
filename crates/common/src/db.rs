@@ -21,10 +21,7 @@ pub async fn connect_and_migrate(
     migrator: &Migrator,
 ) -> anyhow::Result<PgPool> {
     anyhow::ensure!(
-        !schema.is_empty()
-            && schema
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b'_'),
+        !schema.is_empty() && schema.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
         "schema names are lower-case letters and underscores"
     );
     let base = PgConnectOptions::from_str(url)
@@ -33,9 +30,11 @@ pub async fn connect_and_migrate(
     // The schema must exist before the migrations table is created inside it.
     let mut conn = PgConnection::connect_with(&base).await?;
     // The schema name was checked above to be letters and underscores only.
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA IF NOT EXISTS {schema}")))
-        .execute(&mut conn)
-        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema}"
+    )))
+    .execute(&mut conn)
+    .await?;
     conn.close().await?;
 
     let options = base.options([("search_path", schema)]);

@@ -6,7 +6,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-
 use axum::Json;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::StatusCode;
@@ -40,10 +39,19 @@ fn gateway_ctx(state: &AppState) -> AuthContext {
 
 async fn query_status(state: &AppState) -> Option<query_pb::StatusResponse> {
     let request = state
-        .internal(query_pb::StatusRequest {}, &gateway_ctx(state), "query", None)
+        .internal(
+            query_pb::StatusRequest {},
+            &gateway_ctx(state),
+            "query",
+            None,
+        )
         .ok()?;
     let mut client = state.query.clone();
-    client.status(request).await.ok().map(tonic::Response::into_inner)
+    client
+        .status(request)
+        .await
+        .ok()
+        .map(tonic::Response::into_inner)
 }
 
 /// Liveness, with the same shape as the Python server: the record count when
@@ -80,7 +88,11 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
     (code, Json(body)).into_response()
 }
 
-async fn authorize(state: &AppState, headers: &HeaderMap, scope: Scope) -> Result<AuthContext, ApiError> {
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: Scope,
+) -> Result<AuthContext, ApiError> {
     let ctx = state.auth.authenticate(headers).await?;
     if ctx.has(scope) {
         Ok(ctx)
@@ -144,13 +156,22 @@ pub async fn query(State(state): State<Arc<AppState>>, request: Request) -> ApiR
 pub async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
     let ctx = authorize(&state, &headers, Scope::Read).await?;
     maybe_fault(&state, &headers);
-    let grpc = state.internal(query_pb::DescribeTableRequest {}, &ctx, "query", request_id(&headers))?;
+    let grpc = state.internal(
+        query_pb::DescribeTableRequest {},
+        &ctx,
+        "query",
+        request_id(&headers),
+    )?;
     let mut client = state.query.clone();
     let d = client.describe_table(grpc).await?.into_inner();
 
     let mut values = Map::new();
     for column in ["department", "status", "role"] {
-        let list = d.values.get(column).map(|l| l.values.clone()).unwrap_or_default();
+        let list = d
+            .values
+            .get(column)
+            .map(|l| l.values.clone())
+            .unwrap_or_default();
         values.insert(column.into(), json!(list));
     }
     let mut info = Map::new();
@@ -162,9 +183,7 @@ pub async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> A
     }
     if let (Some(min), Some(max)) = (d.project_hours_min, d.project_hours_max) {
         // Always floats, as the Python server sent them.
-        let float = |x: f64| {
-            serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number)
-        };
+        let float = |x: f64| serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number);
         info.insert(
             "project_hours_range".into(),
             json!({ "min": float(min), "max": float(max) }),
@@ -173,14 +192,24 @@ pub async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> A
     Ok(Json(Value::Object(info)).into_response())
 }
 
-fn catalog(state: &AppState) -> Result<cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient<tonic::transport::Channel>, ApiError> {
-    state
-        .catalog
-        .clone()
-        .ok_or(ApiError::Unavailable("Pipelines are not configured on this server"))
+fn catalog(
+    state: &AppState,
+) -> Result<
+    cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient<
+        tonic::transport::Channel,
+    >,
+    ApiError,
+> {
+    state.catalog.clone().ok_or(ApiError::Unavailable(
+        "Pipelines are not configured on this server",
+    ))
 }
 
-fn client_ip(headers: &HeaderMap, connect: Option<&ConnectInfo<SocketAddr>>, trust: bool) -> Option<String> {
+fn client_ip(
+    headers: &HeaderMap,
+    connect: Option<&ConnectInfo<SocketAddr>>,
+    trust: bool,
+) -> Option<String> {
     if trust
         && let Some(ip) = headers
             .get("x-forwarded-for")
@@ -197,10 +226,21 @@ pub async fn create_source(State(state): State<Arc<AppState>>, request: Request)
     let ctx = authorize(&state, &parts.headers, Scope::Admin).await?;
     let body = read_body(body).await?;
     let req = parse_json::<CreateSource>(&body).map_err(ApiError::Validation)?;
-    let grpc = state.internal(req.into_proto(), &ctx, "catalog", request_id(&parts.headers))?;
+    let grpc = state.internal(
+        req.into_proto(),
+        &ctx,
+        "catalog",
+        request_id(&parts.headers),
+    )?;
     let source = catalog(&state)?.create_source(grpc).await?.into_inner();
-    let ip = client_ip(&parts.headers, parts.extensions.get(), state.settings.trust_proxy_headers);
-    state.audit(&ctx, "source.create", Some(&source.id), ip).await;
+    let ip = client_ip(
+        &parts.headers,
+        parts.extensions.get(),
+        state.settings.trust_proxy_headers,
+    );
+    state
+        .audit(&ctx, "source.create", Some(&source.id), ip)
+        .await;
     Ok((StatusCode::CREATED, Json(source_json(&source))).into_response())
 }
 
@@ -209,21 +249,32 @@ pub async fn create_pipeline(State(state): State<Arc<AppState>>, request: Reques
     let ctx = authorize(&state, &parts.headers, Scope::Admin).await?;
     let body = read_body(body).await?;
     let req = parse_json::<CreatePipeline>(&body).map_err(ApiError::Validation)?;
-    let grpc = state.internal(req.into_proto(), &ctx, "catalog", request_id(&parts.headers))?;
+    let grpc = state.internal(
+        req.into_proto(),
+        &ctx,
+        "catalog",
+        request_id(&parts.headers),
+    )?;
     let pipeline = catalog(&state)?.create_pipeline(grpc).await?.into_inner();
-    let ip = client_ip(&parts.headers, parts.extensions.get(), state.settings.trust_proxy_headers);
-    state.audit(&ctx, "pipeline.create", Some(&pipeline.id), ip).await;
+    let ip = client_ip(
+        &parts.headers,
+        parts.extensions.get(),
+        state.settings.trust_proxy_headers,
+    );
+    state
+        .audit(&ctx, "pipeline.create", Some(&pipeline.id), ip)
+        .await;
     Ok((StatusCode::CREATED, Json(pipeline_json(&pipeline))).into_response())
 }
 
 fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
-    uuid::Uuid::parse_str(id)
-        .map(|_| ())
-        .map_err(|_| ApiError::Validation(vec![FieldError {
+    uuid::Uuid::parse_str(id).map(|_| ()).map_err(|_| {
+        ApiError::Validation(vec![FieldError {
             loc: vec!["path".into(), field.into()],
             msg: "Input should be a valid UUID".into(),
             kind: "uuid_parsing",
-        }]))
+        }])
+    })
 }
 
 pub async fn request_run(
@@ -249,13 +300,22 @@ pub async fn get_run(
 ) -> ApiResult {
     let ctx = authorize(&state, &headers, Scope::Read).await?;
     check_id(&run_id, "run_id")?;
-    let grpc = state.internal(catalog_pb::GetRunRequest { run_id }, &ctx, "catalog", request_id(&headers))?;
+    let grpc = state.internal(
+        catalog_pb::GetRunRequest { run_id },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
     let run = catalog(&state)?.get_run(grpc).await?.into_inner();
     Ok(Json(run_json(&run)).into_response())
 }
 
 pub async fn not_found() -> Response {
-    (StatusCode::NOT_FOUND, Json(json!({ "detail": "Not Found" }))).into_response()
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "detail": "Not Found" })),
+    )
+        .into_response()
 }
 
 pub async fn method_not_allowed() -> Response {
@@ -265,4 +325,3 @@ pub async fn method_not_allowed() -> Response {
     )
         .into_response()
 }
-
