@@ -1,0 +1,30 @@
+[package]
+name = "cdq-connectors"
+description = "The connector trait every source implements, the shared connector test suite, and the files and object storage connector."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+cdq-common.workspace = true
+cdq-storage.workspace = true
+hex.workspace = true
+object_store.workspace = true
+polars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

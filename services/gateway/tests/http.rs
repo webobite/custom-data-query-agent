@@ -51,6 +51,7 @@ async fn harness(api_key: Option<&str>, burst: u32) -> Harness {
         db_max_connections: 1,
         query_url: format!("http://{addr}"),
         catalog_url: None,
+        quality_url: None,
         grpc_timeout_ms: 5_000,
         allowed_origins: vec![],
         rate_per_minute: 60,
@@ -193,6 +194,31 @@ async fn keys_limits_and_errors() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&h.app, run).await.0, StatusCode::FORBIDDEN);
+
+    // Starting scheduled runs needs the run scope.
+    let due = Request::post("/v1/schedules/run-due")
+        .header("x-api-key", "test-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&h.app, due).await.0, StatusCode::FORBIDDEN);
+
+    // Reading rejects needs only read, but no quality service is configured.
+    let rejects = Request::get("/v1/tables/employees/rejects?limit=5")
+        .header("x-api-key", "test-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&h.app, rejects).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let bad_table = Request::get("/v1/tables/bad%20name/rejects")
+        .header("x-api-key", "test-key")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&h.app, bad_table).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
 
 #[tokio::test]
@@ -255,6 +281,7 @@ fn test_settings() -> Settings {
         db_max_connections: 1,
         query_url: String::new(),
         catalog_url: None,
+        quality_url: None,
         grpc_timeout_ms: 5_000,
         allowed_origins: vec![],
         rate_per_minute: 60,

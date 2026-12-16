@@ -1,10 +1,12 @@
 //! `cdq-allinone`: every service in one process.
 //!
-//! The query service, and the catalog when `DATABASE_URL` is set, listen on
-//! loopback ports that only this process knows, with a random internal
+//! The query service, and the catalog and quality services when
+//! `DATABASE_URL` is set, listen on loopback ports that only this process
+//! knows, with a random internal
 //! signing key that never leaves it. The gateway serves HTTP on `PORT` and
 //! talks to them exactly as it does when they run apart, so the same code is
-//! tested both ways.
+//! tested both ways. With `NATS_URL` set too, the ingest and lake writer
+//! services run here as well, so the whole pipeline fits in one container.
 //!
 //! This keeps a free host (one small machine) practical: one container, the
 //! same environment variables as the Python server, nothing else to run.
@@ -54,6 +56,27 @@ async fn main() -> anyhow::Result<()> {
             catalog_listener,
             stopped(&stop_rx),
         ));
+        let quality_settings = cdq_quality::Settings::from_env()?;
+        let quality_listener = TcpListener::bind("127.0.0.1:0").await?;
+        gateway_settings.quality_url = Some(format!("http://{}", quality_listener.local_addr()?));
+        tasks.spawn(cdq_quality::serve(
+            quality_settings,
+            key.clone(),
+            quality_listener,
+            stopped(&stop_rx),
+        ));
+        if cdq_common::config::env_opt("NATS_URL").is_some() {
+            tasks.spawn(cdq_ingest::serve(
+                cdq_ingest::Settings::from_env()?,
+                stopped(&stop_rx),
+            ));
+            tasks.spawn(cdq_lakewriter::serve(
+                cdq_lakewriter::Settings::from_env()?,
+                stopped(&stop_rx),
+            ));
+        } else {
+            tracing::info!("NATS_URL is not set: pipeline runs wait until it is");
+        }
     } else {
         tracing::info!("DATABASE_URL is not set: pipelines and per-user keys are off");
     }

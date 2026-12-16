@@ -24,6 +24,8 @@ pub struct Settings {
     pub query_url: String,
     /// `CATALOG_GRPC_URL`. Without it, the pipeline routes answer 503.
     pub catalog_url: Option<String>,
+    /// `QUALITY_GRPC_URL`. Without it, the rejects route answers 503.
+    pub quality_url: Option<String>,
     /// `GRPC_TIMEOUT_MS`, the deadline for each internal call, default 15000.
     pub grpc_timeout_ms: u64,
     /// `ALLOWED_ORIGINS`: comma-separated origins for CORS. `*` is ignored.
@@ -54,6 +56,7 @@ impl Settings {
             db_max_connections: env_parse("DB_MAX_CONNECTIONS", 5)?,
             query_url: env_or("QUERY_GRPC_URL", "http://127.0.0.1:50051"),
             catalog_url: env_opt("CATALOG_GRPC_URL"),
+            quality_url: env_opt("QUALITY_GRPC_URL"),
             grpc_timeout_ms: env_parse("GRPC_TIMEOUT_MS", 15_000)?,
             allowed_origins: env_list("ALLOWED_ORIGINS")
                 .into_iter()

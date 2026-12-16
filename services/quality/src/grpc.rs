@@ -1,0 +1,109 @@
+//! gRPC handlers for quality. The tenant always comes from the signed
+//! internal token, never from a request field.
+
+use cdq_common::Scope;
+use cdq_common::internal_auth::caller;
+use cdq_common::pipeline::is_valid_ident;
+use cdq_contracts::quality::v1 as pb;
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Row};
+use tonic::{Request, Response, Status};
+use uuid::Uuid;
+
+pub struct QualityGrpc {
+    pool: PgPool,
+}
+
+impl QualityGrpc {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[tonic::async_trait]
+impl pb::quality_service_server::QualityService for QualityGrpc {
+    async fn list_rejects(
+        &self,
+        request: Request<pb::ListRejectsRequest>,
+    ) -> Result<Response<pb::ListRejectsResponse>, Status> {
+        let who = caller(&request)?;
+        who.require(Scope::Read)?;
+        let r = request.into_inner();
+        if !is_valid_ident(&r.table) {
+            return Err(Status::invalid_argument(
+                "table must be a lower-case table name",
+            ));
+        }
+        let limit = i64::from(if r.limit == 0 { 100 } else { r.limit.min(1000) });
+
+        // The run to report on: the one asked for, or the table's latest
+        // batch with rejects.
+        let run_id: Option<Uuid> = match r.run_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => Some(
+                Uuid::parse_str(id)
+                    .map_err(|_| Status::invalid_argument("run_id is not a valid id"))?,
+            ),
+            _ => None,
+        };
+        let rows = sqlx::query(
+            "SELECT run_id, table_name, source_row, failed_checks, row_data, rejected_at \
+             FROM rejects WHERE tenant_id = $1 AND table_name = $2 \
+             AND ($3::uuid IS NULL OR run_id = $3) \
+             ORDER BY rejected_at DESC, run_id, source_row LIMIT $4",
+        )
+        .bind(&who.tenant_id)
+        .bind(&r.table)
+        .bind(run_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        let mut rejects = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let at: DateTime<Utc> = row.try_get("rejected_at").map_err(db_error)?;
+            let data: serde_json::Value = row.try_get("row_data").map_err(db_error)?;
+            rejects.push(pb::Reject {
+                run_id: row
+                    .try_get::<Uuid, _>("run_id")
+                    .map_err(db_error)?
+                    .to_string(),
+                table: row.try_get("table_name").map_err(db_error)?,
+                source_row: row.try_get("source_row").map_err(db_error)?,
+                failed_checks: row.try_get("failed_checks").map_err(db_error)?,
+                row_json: data.to_string(),
+                rejected_at: Some(prost_types::Timestamp {
+                    seconds: at.timestamp(),
+                    nanos: i32::try_from(at.timestamp_subsec_nanos()).unwrap_or(0),
+                }),
+            });
+        }
+
+        let report_run = run_id.or_else(|| {
+            rejects
+                .first()
+                .and_then(|r| Uuid::parse_str(&r.run_id).ok())
+        });
+        let total_for_run: i64 = match report_run {
+            Some(id) => sqlx::query_scalar(
+                "SELECT rows_rejected FROM batch_results WHERE run_id = $1 AND tenant_id = $2",
+            )
+            .bind(id)
+            .bind(&who.tenant_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?
+            .unwrap_or(0),
+            None => 0,
+        };
+        Ok(Response::new(pb::ListRejectsResponse {
+            rejects,
+            total_for_run,
+        }))
+    }
+}
+
+fn db_error(err: sqlx::Error) -> Status {
+    tracing::error!(error = %err, "database error");
+    Status::internal("database error")
+}

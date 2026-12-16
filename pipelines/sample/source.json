@@ -1,0 +1,9 @@
+{
+  "name": "sample-employees-csv",
+  "kind": "file",
+  "settings": {
+    "path": "sample_data.csv",
+    "format": "csv",
+    "has_header": true
+  }
+}

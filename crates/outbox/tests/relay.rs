@@ -77,6 +77,7 @@ async fn run(pool: &sqlx::PgPool, nats_url: &str) -> anyhow::Result<()> {
         pipeline_id: uuid::Uuid::now_v7().to_string(),
         pipeline_version: 1,
         requested_by: "user:test".into(),
+        spec: None,
     };
 
     let mut tx = pool.begin().await?;

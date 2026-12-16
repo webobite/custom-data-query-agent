@@ -1,0 +1,33 @@
+[package]
+name = "cdq-ingest"
+description = "Ingest service: reads a pipeline's source through its connector and stages the rows in object storage."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cdq-ingest"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-nats.workspace = true
+async-trait.workspace = true
+cdq-common.workspace = true
+cdq-connectors.workspace = true
+cdq-contracts.workspace = true
+cdq-outbox.workspace = true
+cdq-storage.workspace = true
+prost.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

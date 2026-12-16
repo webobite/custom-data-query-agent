@@ -24,5 +24,11 @@ pub mod events {
     }
 }
 
+pub mod quality {
+    pub mod v1 {
+        tonic::include_proto!("cdq.quality.v1");
+    }
+}
+
 pub use prost;
 pub use prost_types;

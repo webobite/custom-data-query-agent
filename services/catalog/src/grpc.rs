@@ -1,13 +1,16 @@
 //! gRPC handlers for the catalog. The tenant always comes from the signed
 //! internal token, never from a request field.
 
+use std::str::FromStr;
+
 use cdq_common::Scope;
 use cdq_common::internal_auth::caller;
+use cdq_common::pipeline::Contract;
 use cdq_contracts::catalog::v1 as pb;
 use cdq_contracts::events::v1 as ev;
 use chrono::{DateTime, Utc};
 use prost::Message;
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
@@ -122,9 +125,25 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             .schedule
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        if schedule.as_ref().is_some_and(|s| s.len() > 100) {
-            return Err(Status::invalid_argument("schedule is too long"));
+        if let Some(s) = &schedule {
+            check_schedule(s)?;
         }
+        let max_reject_fraction = r.max_reject_fraction.unwrap_or(0.0);
+        if r.columns_json.len() > MAX_SETTINGS_BYTES || r.checks_json.len() > 4 * MAX_SETTINGS_BYTES
+        {
+            return Err(Status::invalid_argument("columns or checks are too large"));
+        }
+        let contract = Contract::from_parts(
+            &r.columns_json,
+            &r.checks_json,
+            max_reject_fraction,
+            &primary_key,
+        )
+        .map_err(Status::invalid_argument)?;
+        let columns_value = serde_json::to_value(&contract.columns)
+            .map_err(|_| Status::internal("could not store columns"))?;
+        let checks_value = serde_json::to_value(&contract.checks)
+            .map_err(|_| Status::internal("could not store checks"))?;
 
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let source_exists = sqlx::query("SELECT 1 FROM sources WHERE id = $1 AND tenant_id = $2")
@@ -140,7 +159,8 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         let id = Uuid::now_v7();
         let row = sqlx::query(
             "INSERT INTO pipelines (id, tenant_id, name, source_id, target_table, write_mode, \
-             primary_key, cursor_column, schedule) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             primary_key, cursor_column, schedule, columns, checks, max_reject_fraction) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              RETURNING version, created_at",
         )
         .bind(id)
@@ -152,6 +172,9 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         .bind(&primary_key)
         .bind(&cursor)
         .bind(&schedule)
+        .bind(&columns_value)
+        .bind(&checks_value)
+        .bind(max_reject_fraction)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_error)?;
@@ -167,6 +190,9 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             schedule,
             version: row.try_get("version").map_err(db_error)?,
             created_at: Some(timestamp(row.try_get("created_at").map_err(db_error)?)),
+            columns_json: columns_value.to_string(),
+            checks_json: checks_value.to_string(),
+            max_reject_fraction,
         }))
     }
 
@@ -190,68 +216,17 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         };
 
         let mut tx = self.pool.begin().await.map_err(db_error)?;
-        let version: i32 =
-            sqlx::query_scalar("SELECT version FROM pipelines WHERE id = $1 AND tenant_id = $2")
-                .bind(pipeline_id)
-                .bind(&who.tenant_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(db_error)?
-                .ok_or_else(|| Status::not_found("pipeline not found"))?;
-
-        let run_id = Uuid::now_v7();
-        let requested_at: DateTime<Utc> = sqlx::query_scalar(
-            "INSERT INTO runs (id, tenant_id, pipeline_id, pipeline_version, status, requested_by) \
-             VALUES ($1, $2, $3, $4, 'requested', $5) RETURNING requested_at",
-        )
-        .bind(run_id)
-        .bind(&who.tenant_id)
-        .bind(pipeline_id)
-        .bind(version)
-        .bind(&requested_by)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_error)?;
-
-        // The run row and the event that announces it commit together.
-        let event_id = Uuid::now_v7();
-        let event = ev::RunRequested {
-            envelope: Some(ev::Envelope {
-                event_id: event_id.to_string(),
-                schema_version: RUN_REQUESTED_VERSION,
-                tenant_id: who.tenant_id.clone(),
-                trace_id: trace_id.clone().unwrap_or_default(),
-                occurred_at: Some(timestamp(requested_at)),
-            }),
-            run_id: run_id.to_string(),
-            pipeline_id: pipeline_id.to_string(),
-            pipeline_version: version,
-            requested_by: requested_by.clone(),
-        };
-        cdq_outbox::enqueue(
+        let run = start_run(
             &mut tx,
-            event_id,
-            &cdq_outbox::subject(RUN_REQUESTED, &who.tenant_id),
-            &event.encode_to_vec(),
+            &who.tenant_id,
+            pipeline_id,
+            &requested_by,
             trace_id.as_deref(),
         )
-        .await
-        .map_err(db_error)?;
+        .await?;
         tx.commit().await.map_err(db_error)?;
-        tracing::info!(%run_id, %pipeline_id, tenant = %who.tenant_id, "run requested");
-
-        Ok(Response::new(pb::Run {
-            id: run_id.to_string(),
-            pipeline_id: pipeline_id.to_string(),
-            status: pb::RunStatus::Requested as i32,
-            requested_by,
-            requested_at: Some(timestamp(requested_at)),
-            finished_at: None,
-            rows_read: 0,
-            rows_loaded: 0,
-            rows_rejected: 0,
-            error: None,
-        }))
+        tracing::info!(run_id = %run.id, %pipeline_id, tenant = %who.tenant_id, "run requested");
+        Ok(Response::new(run))
     }
 
     async fn get_run(
@@ -263,7 +238,7 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         let run_id = parse_id("run_id", &request.get_ref().run_id)?;
         let row = sqlx::query(
             "SELECT id, pipeline_id, status, requested_by, requested_at, finished_at, rows_read, \
-             rows_loaded, rows_rejected, error FROM runs WHERE id = $1 AND tenant_id = $2",
+             rows_loaded, rows_rejected, error, snapshot_id FROM runs WHERE id = $1 AND tenant_id = $2",
         )
         .bind(run_id)
         .bind(&who.tenant_id)
@@ -295,8 +270,184 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             rows_loaded: row.try_get("rows_loaded").map_err(db_error)?,
             rows_rejected: row.try_get("rows_rejected").map_err(db_error)?,
             error: row.try_get("error").map_err(db_error)?,
+            snapshot_id: row.try_get("snapshot_id").map_err(db_error)?,
         }))
     }
+
+    async fn start_due_runs(
+        &self,
+        request: Request<pb::StartDueRunsRequest>,
+    ) -> Result<Response<pb::StartDueRunsResponse>, Status> {
+        let who = caller(&request)?;
+        who.require(Scope::Run)?;
+        let requested_by = {
+            let r = request.get_ref().requested_by.trim();
+            if r.is_empty() {
+                format!("schedule ({})", who.subject)
+            } else {
+                format!("schedule ({})", r.chars().take(180).collect::<String>())
+            }
+        };
+        let now = Utc::now();
+        let rows = sqlx::query(
+            "SELECT id, schedule, last_scheduled_for, created_at FROM pipelines \
+             WHERE tenant_id = $1 AND schedule IS NOT NULL ORDER BY created_at",
+        )
+        .bind(&who.tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?;
+
+        let mut started = Vec::new();
+        for row in rows {
+            let id: Uuid = row.try_get("id").map_err(db_error)?;
+            let schedule: String = row.try_get("schedule").map_err(db_error)?;
+            let last: Option<DateTime<Utc>> =
+                row.try_get("last_scheduled_for").map_err(db_error)?;
+            let created: DateTime<Utc> = row.try_get("created_at").map_err(db_error)?;
+            let Some(due) = due_time(&schedule, last.unwrap_or(created), now) else {
+                continue;
+            };
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
+            // Only the caller that moves last_scheduled_for starts the run,
+            // so two pings for the same time start one run.
+            let claimed = sqlx::query(
+                "UPDATE pipelines SET last_scheduled_for = $3 WHERE id = $1 AND tenant_id = $2 \
+                 AND (last_scheduled_for IS NULL OR last_scheduled_for < $3)",
+            )
+            .bind(id)
+            .bind(&who.tenant_id)
+            .bind(due)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?
+            .rows_affected();
+            if claimed == 0 {
+                continue;
+            }
+            let run = start_run(&mut tx, &who.tenant_id, id, &requested_by, None).await?;
+            tx.commit().await.map_err(db_error)?;
+            tracing::info!(run_id = %run.id, pipeline_id = %id, %due, "scheduled run started");
+            started.push(run);
+        }
+        Ok(Response::new(pb::StartDueRunsResponse { started }))
+    }
+}
+
+/// Records a run as requested and announces it, inside `tx`. The event
+/// carries the pipeline's spec, so the pipeline services never call back.
+async fn start_run(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: &str,
+    pipeline_id: Uuid,
+    requested_by: &str,
+    trace_id: Option<&str>,
+) -> Result<pb::Run, Status> {
+    let row = sqlx::query(
+        "SELECT p.version, p.name, p.target_table, p.write_mode, p.primary_key, p.columns, \
+         p.checks, p.max_reject_fraction, s.kind, s.settings \
+         FROM pipelines p JOIN sources s ON s.id = p.source_id \
+         WHERE p.id = $1 AND p.tenant_id = $2",
+    )
+    .bind(pipeline_id)
+    .bind(tenant_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?
+    .ok_or_else(|| Status::not_found("pipeline not found"))?;
+    let version: i32 = row.try_get("version").map_err(db_error)?;
+    let columns: serde_json::Value = row.try_get("columns").map_err(db_error)?;
+    let checks: serde_json::Value = row.try_get("checks").map_err(db_error)?;
+    let settings: serde_json::Value = row.try_get("settings").map_err(db_error)?;
+    let spec = ev::PipelineSpec {
+        pipeline_name: row.try_get("name").map_err(db_error)?,
+        source_kind: row.try_get("kind").map_err(db_error)?,
+        source_settings_json: settings.to_string(),
+        target_table: row.try_get("target_table").map_err(db_error)?,
+        write_mode: row.try_get("write_mode").map_err(db_error)?,
+        primary_key: row.try_get("primary_key").map_err(db_error)?,
+        columns_json: columns.to_string(),
+        checks_json: checks.to_string(),
+        max_reject_fraction: row.try_get("max_reject_fraction").map_err(db_error)?,
+    };
+
+    let run_id = Uuid::now_v7();
+    let requested_at: DateTime<Utc> = sqlx::query_scalar(
+        "INSERT INTO runs (id, tenant_id, pipeline_id, pipeline_version, status, requested_by) \
+         VALUES ($1, $2, $3, $4, 'requested', $5) RETURNING requested_at",
+    )
+    .bind(run_id)
+    .bind(tenant_id)
+    .bind(pipeline_id)
+    .bind(version)
+    .bind(requested_by)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db_error)?;
+
+    // The run row and the event that announces it commit together.
+    let event_id = Uuid::now_v7();
+    let event = ev::RunRequested {
+        envelope: Some(ev::Envelope {
+            event_id: event_id.to_string(),
+            schema_version: RUN_REQUESTED_VERSION,
+            tenant_id: tenant_id.to_string(),
+            trace_id: trace_id.unwrap_or_default().to_string(),
+            occurred_at: Some(timestamp(requested_at)),
+        }),
+        run_id: run_id.to_string(),
+        pipeline_id: pipeline_id.to_string(),
+        pipeline_version: version,
+        requested_by: requested_by.to_string(),
+        spec: Some(spec),
+    };
+    cdq_outbox::enqueue(
+        tx,
+        event_id,
+        &cdq_outbox::subject(RUN_REQUESTED, tenant_id),
+        &event.encode_to_vec(),
+        trace_id,
+    )
+    .await
+    .map_err(db_error)?;
+
+    Ok(pb::Run {
+        id: run_id.to_string(),
+        pipeline_id: pipeline_id.to_string(),
+        status: pb::RunStatus::Requested as i32,
+        requested_by: requested_by.to_string(),
+        requested_at: Some(timestamp(requested_at)),
+        finished_at: None,
+        rows_read: 0,
+        rows_loaded: 0,
+        rows_rejected: 0,
+        error: None,
+        snapshot_id: None,
+    })
+}
+
+/// Checks a cron expression (five fields, or six with seconds first; UTC).
+#[allow(clippy::result_large_err)]
+fn check_schedule(schedule: &str) -> Result<(), Status> {
+    if schedule.len() > 100 {
+        return Err(Status::invalid_argument("schedule is too long"));
+    }
+    croner::Cron::from_str(schedule).map(drop).map_err(|e| {
+        Status::invalid_argument(format!("schedule is not a valid cron expression: {e}"))
+    })
+}
+
+/// The latest time `schedule` fired after `since` and at or before `now`, if
+/// any. Missed times are not made up one by one: a pipeline that missed
+/// three nights runs once.
+pub(crate) fn due_time(
+    schedule: &str,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let cron = croner::Cron::from_str(schedule).ok()?;
+    let latest = cron.find_previous_occurrence(&now, true).ok()?;
+    (latest > since).then_some(latest)
 }
 
 fn timestamp(t: DateTime<Utc>) -> prost_types::Timestamp {
@@ -373,6 +524,21 @@ mod tests {
         assert!(check_ident("t", "Employees").is_err());
         assert!(check_ident("t", "a;drop").is_err());
         assert!(check_ident("t", "").is_err());
+    }
+
+    #[test]
+    fn schedules() {
+        use chrono::TimeZone;
+        assert!(check_schedule("0 2 * * *").is_ok());
+        assert!(check_schedule("*/5 * * * * *").is_ok());
+        assert!(check_schedule("not a cron").is_err());
+        let at = |h, m| Utc.with_ymd_and_hms(2026, 12, 16, h, m, 0).unwrap();
+        // Daily at 02:00: due once 02:00 has passed since the last run.
+        assert_eq!(due_time("0 2 * * *", at(1, 0), at(2, 30)), Some(at(2, 0)));
+        assert_eq!(due_time("0 2 * * *", at(2, 0), at(2, 30)), None);
+        assert_eq!(due_time("0 2 * * *", at(1, 0), at(1, 59)), None);
+        // Missed several times: one run, for the latest time.
+        assert_eq!(due_time("0 * * * *", at(1, 0), at(5, 30)), Some(at(5, 0)));
     }
 
     #[test]

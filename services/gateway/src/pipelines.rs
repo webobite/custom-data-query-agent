@@ -55,7 +55,17 @@ pub struct CreatePipeline {
     #[serde(default)]
     pub primary_key: Vec<String>,
     pub cursor_column: Option<String>,
+    /// Cron expression in UTC; due runs start when `/v1/schedules/run-due`
+    /// is called.
     pub schedule: Option<String>,
+    /// Column name to type: string, bigint, double, boolean, date, timestamp.
+    #[serde(default)]
+    pub columns: serde_json::Map<String, Value>,
+    /// Checks, for example `{"check": "not_null", "column": "id"}`.
+    #[serde(default)]
+    pub checks: Vec<Value>,
+    /// Share of rows (0 to 1) that may be rejected before the batch fails.
+    pub max_reject_fraction: Option<f64>,
 }
 
 impl CreatePipeline {
@@ -72,6 +82,9 @@ impl CreatePipeline {
             primary_key: self.primary_key,
             cursor_column: self.cursor_column,
             schedule: self.schedule,
+            columns_json: Value::Object(self.columns).to_string(),
+            checks_json: Value::Array(self.checks).to_string(),
+            max_reject_fraction: self.max_reject_fraction,
         }
     }
 }
@@ -133,6 +146,9 @@ pub fn pipeline_json(p: &pb::Pipeline) -> Value {
         "primary_key": p.primary_key,
         "cursor_column": p.cursor_column,
         "schedule": p.schedule,
+        "columns": serde_json::from_str::<Value>(&p.columns_json).unwrap_or(Value::Null),
+        "checks": serde_json::from_str::<Value>(&p.checks_json).unwrap_or(Value::Null),
+        "max_reject_fraction": p.max_reject_fraction,
         "version": p.version,
         "created_at": time(p.created_at.as_ref()),
     })
@@ -150,5 +166,17 @@ pub fn run_json(r: &pb::Run) -> Value {
         "rows_loaded": r.rows_loaded,
         "rows_rejected": r.rows_rejected,
         "error": r.error,
+        "snapshot_id": r.snapshot_id,
+    })
+}
+
+pub fn reject_json(r: &cdq_contracts::quality::v1::Reject) -> Value {
+    json!({
+        "run_id": r.run_id,
+        "table": r.table,
+        "source_row": r.source_row,
+        "failed_checks": r.failed_checks,
+        "row": serde_json::from_str::<Value>(&r.row_json).unwrap_or(Value::Null),
+        "rejected_at": time(r.rejected_at.as_ref()),
     })
 }

@@ -1,0 +1,24 @@
+{
+  "name": "sample-employees",
+  "source_id": "__SOURCE_ID__",
+  "target_table": "employees",
+  "write_mode": "merge",
+  "primary_key": ["id"],
+  "schedule": "0 2 * * *",
+  "columns": {
+    "id": "bigint",
+    "name": "string",
+    "department": "string",
+    "project_hours": "double",
+    "join_date": "date",
+    "status": "string",
+    "role": "string"
+  },
+  "checks": [
+    {"check": "not_null", "column": "id"},
+    {"check": "not_null", "column": "name"},
+    {"check": "accepted_values", "column": "status", "values": ["active", "on_leave"]},
+    {"check": "range", "column": "project_hours", "min": 0}
+  ],
+  "max_reject_fraction": 0.1
+}

@@ -7,11 +7,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use cdq_common::{AuthContext, Scope};
 use cdq_contracts::catalog::v1 as catalog_pb;
+use cdq_contracts::quality::v1 as quality_pb;
 use cdq_contracts::query::v1 as query_pb;
 use http::HeaderMap;
 use serde_json::{Map, Value, json};
@@ -20,7 +21,9 @@ use crate::AppState;
 use crate::error::{ApiError, FieldError};
 use crate::limits::read_body;
 use crate::model::{QueryRequest, parse_json};
-use crate::pipelines::{CreatePipeline, CreateSource, pipeline_json, run_json, source_json};
+use crate::pipelines::{
+    CreatePipeline, CreateSource, pipeline_json, reject_json, run_json, source_json,
+};
 
 type ApiResult = Result<Response, ApiError>;
 
@@ -308,6 +311,73 @@ pub async fn get_run(
     )?;
     let run = catalog(&state)?.get_run(grpc).await?.into_inner();
     Ok(Json(run_json(&run)).into_response())
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RejectsQuery {
+    run_id: Option<String>,
+    limit: Option<u32>,
+}
+
+/// Rows a table's pipeline rejected, newest first, with the failed checks.
+pub async fn list_rejects(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    query: Result<Query<RejectsQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
+    let Query(query) = query.map_err(|_| {
+        ApiError::Validation(vec![FieldError {
+            loc: vec!["query".into()],
+            msg: "Use run_id and limit (1 to 1000) only".into(),
+            kind: "value_error",
+        }])
+    })?;
+    if !cdq_common::pipeline::is_valid_ident(&table) {
+        return Err(ApiError::Validation(vec![FieldError {
+            loc: vec!["path".into(), "table".into()],
+            msg: "Table names are lower-case letters, digits and underscores".into(),
+            kind: "value_error",
+        }]));
+    }
+    if let Some(run_id) = &query.run_id {
+        check_id(run_id, "run_id")?;
+    }
+    let mut client = state.quality.clone().ok_or(ApiError::Unavailable(
+        "Data quality is not configured on this server",
+    ))?;
+    let grpc = state.internal(
+        quality_pb::ListRejectsRequest {
+            table,
+            run_id: query.run_id,
+            limit: query.limit.unwrap_or(100).clamp(1, 1000),
+        },
+        &ctx,
+        "quality",
+        request_id(&headers),
+    )?;
+    let out = client.list_rejects(grpc).await?.into_inner();
+    let rejects: Vec<Value> = out.rejects.iter().map(reject_json).collect();
+    Ok(Json(json!({ "rejects": rejects, "total_for_run": out.total_for_run })).into_response())
+}
+
+/// Starts every pipeline run whose schedule is due. Called by a timer such
+/// as the GitHub Actions cron workflow. Safe to call often.
+pub async fn run_due(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Run).await?;
+    let grpc = state.internal(
+        catalog_pb::StartDueRunsRequest {
+            requested_by: ctx.subject.clone(),
+        },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let out = catalog(&state)?.start_due_runs(grpc).await?.into_inner();
+    let runs: Vec<Value> = out.started.iter().map(run_json).collect();
+    Ok(Json(json!({ "started": runs })).into_response())
 }
 
 pub async fn not_found() -> Response {

@@ -1,7 +1,7 @@
 //! The gateway: the only service reachable from outside.
 //!
 //! It checks API keys, scopes and rate limits, serves the HTTP API and calls
-//! the query and catalog services over gRPC with a short-lived signed token
+//! the query, catalog and quality services over gRPC with a short-lived signed token
 //! that names the tenant and the caller.
 
 mod auth;
@@ -22,6 +22,7 @@ use axum::routing::{get, post};
 use cdq_common::AuthContext;
 use cdq_common::internal_auth::InternalKey;
 use cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient;
+use cdq_contracts::quality::v1::quality_service_client::QualityServiceClient;
 use cdq_contracts::query::v1::query_service_client::QueryServiceClient;
 use http::{HeaderName, HeaderValue, Method};
 use sqlx::PgPool;
@@ -49,6 +50,7 @@ pub struct AppState {
     key: InternalKey,
     query: QueryServiceClient<Channel>,
     catalog: Option<CatalogServiceClient<Channel>>,
+    quality: Option<QualityServiceClient<Channel>>,
     pool: Option<PgPool>,
 }
 
@@ -129,6 +131,11 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         .as_deref()
         .map(|url| channel(url, settings.grpc_timeout_ms).map(CatalogServiceClient::new))
         .transpose()?;
+    let quality = settings
+        .quality_url
+        .as_deref()
+        .map(|url| channel(url, settings.grpc_timeout_ms).map(QualityServiceClient::new))
+        .transpose()?;
 
     let auth = Authenticator::new(&settings, pool.clone());
     if !auth.keys_required() {
@@ -151,6 +158,7 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         key,
         query,
         catalog,
+        quality,
         pool,
     }))
 }
@@ -172,6 +180,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(routes::request_run),
         )
         .route("/v1/runs/{run_id}", get(routes::get_run))
+        .route("/v1/tables/{table}/rejects", get(routes::list_rejects))
+        .route("/v1/schedules/run-due", post(routes::run_due))
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
         .layer(axum::middleware::from_fn_with_state(
