@@ -35,6 +35,8 @@ async fn harness(api_key: Option<&str>, burst: u32) -> Harness {
         memory_limit_mb: 256,
         threads: 1,
         timeout_ms: 5_000,
+        personal_columns: vec!["name".into()],
+        sql_max_rows: 1_000,
     };
     tokio::spawn(cdq_query::serve(
         query_settings,
@@ -249,6 +251,8 @@ async fn missing_data_fails_closed() {
         memory_limit_mb: 256,
         threads: 1,
         timeout_ms: 5_000,
+        personal_columns: vec!["name".into()],
+        sql_max_rows: 1_000,
     };
     tokio::spawn(cdq_query::serve(
         settings,

@@ -47,12 +47,7 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         let engine = self.engine()?;
         let query = to_query(request.into_inner())?;
         let (rows, total) = engine.run(query, self.timeout).await.map_err(|e| match e {
-            QueryError::Invalid(m) => Status::invalid_argument(m),
-            QueryError::Timeout => Status::deadline_exceeded("query timed out"),
-            QueryError::Internal(m) => {
-                tracing::error!(error = %m, "query failed");
-                Status::internal("query failed")
-            }
+            other => status(other),
         })?;
         let rows_json =
             serde_json::to_vec(&rows).map_err(|_| Status::internal("could not encode rows"))?;
@@ -92,6 +87,88 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         }))
     }
 
+    async fn describe_sql_tables(
+        &self,
+        request: Request<pb::DescribeSqlTablesRequest>,
+    ) -> Result<Response<pb::DescribeSqlTablesResponse>, Status> {
+        let ctx = caller(&request)?;
+        ctx.require(Scope::Read)?;
+        let admin = ctx.has(Scope::Admin);
+        let engine = self.engine()?.clone();
+        let (tables, max_rows) = tokio::task::spawn_blocking(move || engine.describe_sql(admin))
+            .await
+            .map_err(|_| Status::internal("describe failed"))?
+            .map_err(status)?;
+        let tables = tables
+            .into_iter()
+            .map(|t| pb::SqlTable {
+                name: t.name,
+                columns: t
+                    .columns
+                    .into_iter()
+                    .map(|c| pb::SqlColumn {
+                        name: c.name,
+                        r#type: c.ty,
+                        personal: c.personal,
+                        masked: c.masked,
+                    })
+                    .collect(),
+                value_hints: t
+                    .value_hints
+                    .into_iter()
+                    .map(|(k, v)| (k, pb::StringList { values: v }))
+                    .collect(),
+                records: t.records,
+            })
+            .collect();
+        Ok(Response::new(pb::DescribeSqlTablesResponse {
+            tables,
+            max_rows,
+        }))
+    }
+
+    async fn run_sql(
+        &self,
+        request: Request<pb::RunSqlRequest>,
+    ) -> Result<Response<pb::RunSqlResponse>, Status> {
+        let ctx = caller(&request)?;
+        ctx.require(Scope::Read)?;
+        let admin = ctx.has(Scope::Admin);
+        let engine = self.engine()?;
+        let r = request.into_inner();
+        if r.limit == 0 || r.limit > MAX_LIMIT {
+            return Err(Status::invalid_argument(format!(
+                "limit must be between 1 and {MAX_LIMIT}"
+            )));
+        }
+        if r.offset > MAX_OFFSET {
+            return Err(Status::invalid_argument(format!(
+                "offset must be at most {MAX_OFFSET}"
+            )));
+        }
+        let answer = engine
+            .run_sql(&r.sql, admin, r.limit, r.offset, self.timeout)
+            .await
+            .map_err(status)?;
+        let rows_json = serde_json::to_vec(&answer.rows)
+            .map_err(|_| Status::internal("could not encode rows"))?;
+        tracing::info!(
+            total = answer.total,
+            returned = answer.rows.len(),
+            masked = !answer.masked.is_empty(),
+            "checked SQL served"
+        );
+        Ok(Response::new(pb::RunSqlResponse {
+            sql: answer.sql,
+            columns: answer.columns,
+            rows_json,
+            total_rows: answer.total,
+            capped: answer.capped,
+            masked_columns: answer.masked,
+            tables: answer.tables,
+        }))
+    }
+
     async fn status(
         &self,
         request: Request<pb::StatusRequest>,
@@ -107,6 +184,31 @@ impl pb::query_service_server::QueryService for QueryGrpc {
                 records: 0,
             },
         }))
+    }
+}
+
+/// Maps an engine error to a status. A refusal carries its reason code in
+/// the `cdq-refusal` metadata, so callers can tell refusals apart.
+fn status(e: QueryError) -> Status {
+    match e {
+        QueryError::Invalid(m) => Status::invalid_argument(m),
+        QueryError::Timeout => Status::deadline_exceeded("query timed out"),
+        QueryError::Refused(refusal) => {
+            let mut status = Status::failed_precondition(refusal.message);
+            if let Ok(code) = refusal.reason.code().parse() {
+                status
+                    .metadata_mut()
+                    .insert(cdq_sqlguard::REFUSAL_METADATA, code);
+            }
+            status
+        }
+        QueryError::Sql(class) => {
+            Status::invalid_argument(format!("the SQL could not run ({class})"))
+        }
+        QueryError::Internal(m) => {
+            tracing::error!(error = %m, "query failed");
+            Status::internal("query failed")
+        }
     }
 }
 

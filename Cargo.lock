@@ -750,6 +750,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdq-ask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "cdq-common",
+ "cdq-contracts",
+ "cdq-query",
+ "cdq-sqlguard",
+ "chrono",
+ "prost",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "cdq-catalog"
 version = "0.1.0"
 dependencies = [
@@ -976,6 +1001,7 @@ dependencies = [
  "anyhow",
  "cdq-common",
  "cdq-contracts",
+ "cdq-sqlguard",
  "chrono",
  "duckdb",
  "serde_json",
@@ -985,6 +1011,14 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+]
+
+[[package]]
+name = "cdq-sqlguard"
+version = "0.1.0"
+dependencies = [
+ "sqlparser",
+ "thiserror",
 ]
 
 [[package]]
