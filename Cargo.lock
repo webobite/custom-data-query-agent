@@ -734,10 +734,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdq-agents"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "async-trait",
+ "cdq-ask",
+ "cdq-common",
+ "cdq-connectors",
+ "cdq-contracts",
+ "cdq-outbox",
+ "cdq-quality",
+ "chrono",
+ "polars",
+ "prost",
+ "prost-types",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cdq-allinone"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cdq-agents",
  "cdq-ask",
  "cdq-catalog",
  "cdq-common",

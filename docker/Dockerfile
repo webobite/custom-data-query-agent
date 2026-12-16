@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1.7
 #
 # One Dockerfile for every Rust service. Pick one with --build-arg SERVICE=...
-#   allinone (default), gateway, query, ask, catalog, ingest, quality, lakewriter
+#   allinone (default), gateway, query, ask, catalog, ingest, quality, lakewriter,
+#   agents
 #
 #   docker build -f docker/Dockerfile --build-arg SERVICE=gateway -t cdq-gateway .
 #

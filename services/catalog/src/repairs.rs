@@ -54,6 +54,7 @@ pub fn validate_change(
 }
 
 /// Records version `version` of a pipeline's config.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_version(
     tx: &mut Transaction<'_, Postgres>,
     tenant: &str,

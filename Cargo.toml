@@ -9,6 +9,7 @@ members = [
     "crates/sqlguard",
     "crates/cli",
     "services/ask",
+    "services/agents",
     "services/ingest",
     "services/quality",
     "services/lakewriter",
@@ -35,6 +36,7 @@ cdq-storage = { path = "crates/storage" }
 cdq-connectors = { path = "crates/connectors" }
 cdq-sqlguard = { path = "crates/sqlguard" }
 cdq-ask = { path = "services/ask" }
+cdq-agents = { path = "services/agents" }
 cdq-query = { path = "services/query" }
 cdq-catalog = { path = "services/catalog" }
 cdq-gateway = { path = "services/gateway" }
