@@ -1,0 +1,92 @@
+# Local stack for the Rust services.
+#
+#   cp .env.example .env            # then set INTERNAL_TOKEN_SECRET
+#   docker compose up --build       # Postgres, NATS, query, catalog, gateway
+#   docker compose --profile allinone up --build allinone   # one container instead
+#
+# The gateway listens on http://localhost:8000. Nothing here is for production:
+# Postgres has a fixed local password and NATS has no auth.
+
+name: cdq
+
+x-rust: &rust
+  restart: unless-stopped
+  environment: &rust-env
+    INTERNAL_TOKEN_SECRET: ${INTERNAL_TOKEN_SECRET:?set INTERNAL_TOKEN_SECRET in .env}
+    LOG_FORMAT: ${LOG_FORMAT:-pretty}
+    LOG_LEVEL: ${LOG_LEVEL:-info}
+    TENANCY_MODE: ${TENANCY_MODE:-single}
+    DEFAULT_TENANT: ${DEFAULT_TENANT:-default}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: cdq
+      POSTGRES_PASSWORD: cdq-local-only
+      POSTGRES_DB: cdq
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cdq -d cdq"]
+      interval: 2s
+      retries: 30
+
+  nats:
+    image: nats:2.11-alpine
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    ports: ["127.0.0.1:4222:4222", "127.0.0.1:8222:8222"]
+    volumes: [natsdata:/data]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 2s
+      retries: 30
+
+  query:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: query } }
+    environment:
+      <<: *rust-env
+      QUERY_GRPC_ADDR: 0.0.0.0:50051
+
+  catalog:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: catalog } }
+    environment:
+      <<: *rust-env
+      CATALOG_GRPC_ADDR: 0.0.0.0:50052
+      DATABASE_URL: postgres://cdq:cdq-local-only@postgres:5432/cdq
+      NATS_URL: nats://nats:4222
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_healthy }
+
+  gateway:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: gateway } }
+    environment:
+      <<: *rust-env
+      PORT: "8000"
+      API_KEY: ${API_KEY:-}
+      DATABASE_URL: postgres://cdq:cdq-local-only@postgres:5432/cdq
+      QUERY_GRPC_URL: http://query:50051
+      CATALOG_GRPC_URL: http://catalog:50052
+    ports: ["127.0.0.1:8000:8000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      query: { condition: service_started }
+      catalog: { condition: service_started }
+
+  allinone:
+    profiles: [allinone]
+    restart: unless-stopped
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: allinone } }
+    environment:
+      PORT: "8000"
+      API_KEY: ${API_KEY:-}
+      LOG_FORMAT: ${LOG_FORMAT:-pretty}
+    ports: ["127.0.0.1:8001:8000"]
+
+volumes:
+  pgdata:
+  natsdata:

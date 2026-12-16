@@ -1,0 +1,72 @@
+//! Connecting to NATS and setting up the JetStream streams.
+//!
+//! The host is chosen by settings alone: a local container
+//! (`nats://localhost:4222`), Synadia Cloud's free plan
+//! (`tls://connect.ngs.global` with a credentials file), or a self-run cluster
+//! later.
+//!
+//! Settings:
+//! - `NATS_URL` (required to turn events on)
+//! - `NATS_CREDS_FILE`: path to a `.creds` file (Synadia gives you one)
+//! - `NATS_CREDS`: the same file's contents, for hosts that only take secrets
+//!   as environment variables
+
+use std::time::Duration;
+
+use async_nats::jetstream::{self, stream};
+use cdq_common::config::env_opt;
+
+/// The stream that holds run events (`run.requested.<tenant>` and later
+/// `run.failed.<tenant>`, ...).
+pub const RUNS_STREAM: &str = "CDQ_RUNS";
+/// How long JetStream remembers a message id to drop a repeat.
+pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone)]
+pub struct NatsSettings {
+    pub url: String,
+    pub creds_file: Option<String>,
+    pub creds: Option<String>,
+    pub name: String,
+}
+
+impl NatsSettings {
+    /// Reads the settings. Returns `None` when `NATS_URL` is unset.
+    pub fn from_env(name: &str) -> Option<Self> {
+        Some(Self {
+            url: env_opt("NATS_URL")?,
+            creds_file: env_opt("NATS_CREDS_FILE"),
+            creds: env_opt("NATS_CREDS"),
+            name: name.to_string(),
+        })
+    }
+}
+
+/// Connects to NATS.
+pub async fn connect(settings: &NatsSettings) -> anyhow::Result<async_nats::Client> {
+    let mut options = async_nats::ConnectOptions::new()
+        .name(&settings.name)
+        .connection_timeout(Duration::from_secs(10))
+        .retry_on_initial_connect();
+    if let Some(path) = &settings.creds_file {
+        options = options.credentials_file(path).await?;
+    } else if let Some(creds) = &settings.creds {
+        options = options.credentials(creds)?;
+    }
+    let client = options.connect(&settings.url).await?;
+    Ok(client)
+}
+
+/// Creates the streams if they are missing. Safe to call from every service.
+pub async fn ensure_streams(js: &jetstream::Context) -> anyhow::Result<()> {
+    js.get_or_create_stream(stream::Config {
+        name: RUNS_STREAM.to_string(),
+        subjects: vec!["run.>".to_string()],
+        duplicate_window: DUPLICATE_WINDOW,
+        max_age: Duration::from_secs(7 * 24 * 3600),
+        storage: stream::StorageType::File,
+        ..Default::default()
+    })
+    .await?;
+    Ok(())
+}

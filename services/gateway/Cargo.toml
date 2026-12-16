@@ -1,0 +1,50 @@
+[package]
+name = "cdq-gateway"
+description = "Gateway: the only public service. Checks keys and rate limits, serves the HTTP API and calls the other services over gRPC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cdq-gateway"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+bytes.workspace = true
+cdq-common.workspace = true
+cdq-contracts.workspace = true
+chrono.workspace = true
+clap.workspace = true
+governor.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+prost-types.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+cdq-query.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,88 @@
+//! `cdq-allinone`: every service in one process.
+//!
+//! The query service, and the catalog when `DATABASE_URL` is set, listen on
+//! loopback ports that only this process knows, with a random internal
+//! signing key that never leaves it. The gateway serves HTTP on `PORT` and
+//! talks to them exactly as it does when they run apart, so the same code is
+//! tested both ways.
+//!
+//! This keeps a free host (one small machine) practical: one container, the
+//! same environment variables as the Python server, nothing else to run.
+
+use std::future::Future;
+
+use cdq_common::internal_auth::InternalKey;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+fn stopped(rx: &watch::Receiver<bool>) -> impl Future<Output = ()> + Send + 'static {
+    let mut rx = rx.clone();
+    async move {
+        let _ = rx.wait_for(|stop| *stop).await;
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    cdq_common::telemetry::init("allinone");
+    let key = InternalKey::random();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+
+    // Query service on a private loopback port.
+    let query_listener = TcpListener::bind("127.0.0.1:0").await?;
+    let query_addr = query_listener.local_addr()?;
+    let query_settings = cdq_query::Settings::from_env()?;
+    tasks.spawn(cdq_query::serve(
+        query_settings,
+        key.clone(),
+        query_listener,
+        stopped(&stop_rx),
+    ));
+
+    let mut gateway_settings = cdq_gateway::Settings::from_env()?;
+    gateway_settings.query_url = format!("http://{query_addr}");
+
+    // Catalog, only with a database.
+    if gateway_settings.database_url.is_some() {
+        let catalog_settings = cdq_catalog::Settings::from_env()?;
+        let catalog_listener = TcpListener::bind("127.0.0.1:0").await?;
+        gateway_settings.catalog_url = Some(format!("http://{}", catalog_listener.local_addr()?));
+        tasks.spawn(cdq_catalog::serve(
+            catalog_settings,
+            key.clone(),
+            catalog_listener,
+            stopped(&stop_rx),
+        ));
+    } else {
+        tracing::info!("DATABASE_URL is not set: pipelines and per-user keys are off");
+    }
+
+    let listener = TcpListener::bind(&gateway_settings.bind).await?;
+    tracing::info!(addr = %gateway_settings.bind, "all-in-one gateway listening");
+    tasks.spawn(cdq_gateway::serve(
+        gateway_settings,
+        key,
+        listener,
+        stopped(&stop_rx),
+    ));
+
+    // Stop everything on a signal, or when any service ends on its own.
+    let result = tokio::select! {
+        () = cdq_common::shutdown::signal() => Ok(()),
+        Some(done) = tasks.join_next() => match done {
+            Ok(Ok(())) => Err(anyhow::anyhow!("a service stopped unexpectedly")),
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(err.into()),
+        },
+    };
+    let _ = stop_tx.send(true);
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(std::time::Duration::from_secs(10), drain)
+        .await
+        .is_err()
+    {
+        tracing::warn!("services did not stop within 10 seconds");
+    }
+    result
+}

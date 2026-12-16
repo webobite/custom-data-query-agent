@@ -1,0 +1,26 @@
+[package]
+name = "cdq-common"
+description = "Shared pieces: settings, logging, internal service tokens, tenancy and Postgres setup."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+serde.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+hex.workspace = true
+
+[lints]
+workspace = true

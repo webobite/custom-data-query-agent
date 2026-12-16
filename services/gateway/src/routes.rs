@@ -1,0 +1,327 @@
+//! HTTP routes.
+//!
+//! `/`, `/health`, `/query` and `/schema` behave as the Python server's did,
+//! so the current CLI and tests work unchanged. `/v1/...` is the new API.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use cdq_common::{AuthContext, Scope};
+use cdq_contracts::catalog::v1 as catalog_pb;
+use cdq_contracts::query::v1 as query_pb;
+use http::HeaderMap;
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::error::{ApiError, FieldError};
+use crate::limits::read_body;
+use crate::model::{QueryRequest, parse_json};
+use crate::pipelines::{CreatePipeline, CreateSource, pipeline_json, run_json, source_json};
+
+type ApiResult = Result<Response, ApiError>;
+
+pub async fn root() -> Json<Value> {
+    Json(json!({ "message": "Custom Data Query Server is running." }))
+}
+
+/// The gateway's own identity for calls it makes for itself.
+fn gateway_ctx(state: &AppState) -> AuthContext {
+    AuthContext {
+        tenant_id: state.settings.tenancy.default_tenant.clone(),
+        subject: "gateway".into(),
+        scopes: vec![Scope::Read],
+    }
+}
+
+async fn query_status(state: &AppState) -> Option<query_pb::StatusResponse> {
+    let request = state
+        .internal(
+            query_pb::StatusRequest {},
+            &gateway_ctx(state),
+            "query",
+            None,
+        )
+        .ok()?;
+    let mut client = state.query.clone();
+    client
+        .status(request)
+        .await
+        .ok()
+        .map(tonic::Response::into_inner)
+}
+
+/// Liveness, with the same shape as the Python server: the record count when
+/// data is loaded, 503 when it is not.
+pub async fn health(State(state): State<Arc<AppState>>) -> Response {
+    match query_status(&state).await {
+        Some(s) if s.ready => Json(json!({ "status": "ok", "records": s.records })).into_response(),
+        _ => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "status": "unhealthy" })),
+        )
+            .into_response(),
+    }
+}
+
+/// Readiness: data loaded, and the database reachable when one is set.
+pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
+    let query_ready = query_status(&state).await.is_some_and(|s| s.ready);
+    let db_ready = match &state.pool {
+        Some(pool) => sqlx::query("SELECT 1").execute(pool).await.is_ok(),
+        None => true,
+    };
+    let body = json!({
+        "status": if query_ready && db_ready { "ready" } else { "not ready" },
+        "query": query_ready,
+        "database": if state.pool.is_some() { json!(db_ready) } else { Value::Null },
+        "catalog": state.catalog.is_some(),
+    });
+    let code = if query_ready && db_ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(body)).into_response()
+}
+
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: Scope,
+) -> Result<AuthContext, ApiError> {
+    let ctx = state.auth.authenticate(headers).await?;
+    if ctx.has(scope) {
+        Ok(ctx)
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
+fn request_id(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Lets the parity tests make the server fail mid-request, to check that
+/// errors never leak internals. Only with `CDQ_ENABLE_TEST_FAULTS=true`.
+fn maybe_fault(state: &AppState, headers: &HeaderMap) {
+    if state.settings.test_faults
+        && headers
+            .get("x-cdq-test-fault")
+            .is_some_and(|v| v.as_bytes() == b"panic")
+    {
+        panic!("test fault requested");
+    }
+}
+
+pub async fn query(State(state): State<Arc<AppState>>, request: Request) -> ApiResult {
+    let (parts, body) = request.into_parts();
+    let ctx = authorize(&state, &parts.headers, Scope::Read).await?;
+    let body = read_body(body).await?;
+    let req = parse_json::<QueryRequest>(&body)
+        .and_then(QueryRequest::into_proto)
+        .map_err(ApiError::Validation)?;
+    maybe_fault(&state, &parts.headers);
+
+    let (limit, offset) = (req.limit, req.offset);
+    let grpc = state.internal(req, &ctx, "query", request_id(&parts.headers))?;
+    let mut client = state.query.clone();
+    let response = client.run_query(grpc).await?.into_inner();
+
+    let data: Value = serde_json::from_slice(&response.rows_json).map_err(|err| {
+        tracing::error!(error = %err, "query service sent invalid rows");
+        ApiError::Internal
+    })?;
+    let returned = data.as_array().map_or(0, Vec::len) as u64;
+    tracing::info!(total = response.total_matches, returned, "query answered");
+    Ok(Json(json!({
+        "data": data,
+        "metadata": {
+            "total_matches": response.total_matches,
+            "returned": returned,
+            "limit": limit,
+            "offset": offset,
+            "has_more": u64::from(offset) + returned < response.total_matches,
+        }
+    }))
+    .into_response())
+}
+
+pub async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
+    maybe_fault(&state, &headers);
+    let grpc = state.internal(
+        query_pb::DescribeTableRequest {},
+        &ctx,
+        "query",
+        request_id(&headers),
+    )?;
+    let mut client = state.query.clone();
+    let d = client.describe_table(grpc).await?.into_inner();
+
+    let mut values = Map::new();
+    for column in ["department", "status", "role"] {
+        let list = d
+            .values
+            .get(column)
+            .map(|l| l.values.clone())
+            .unwrap_or_default();
+        values.insert(column.into(), json!(list));
+    }
+    let mut info = Map::new();
+    info.insert("columns".into(), json!(d.columns));
+    info.insert("records".into(), json!(d.records));
+    info.insert("values".into(), Value::Object(values));
+    if let (Some(min), Some(max)) = (&d.join_date_min, &d.join_date_max) {
+        info.insert("join_date_range".into(), json!({ "min": min, "max": max }));
+    }
+    if let (Some(min), Some(max)) = (d.project_hours_min, d.project_hours_max) {
+        // Always floats, as the Python server sent them.
+        let float = |x: f64| serde_json::Number::from_f64(x).map_or(Value::Null, Value::Number);
+        info.insert(
+            "project_hours_range".into(),
+            json!({ "min": float(min), "max": float(max) }),
+        );
+    }
+    Ok(Json(Value::Object(info)).into_response())
+}
+
+fn catalog(
+    state: &AppState,
+) -> Result<
+    cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient<
+        tonic::transport::Channel,
+    >,
+    ApiError,
+> {
+    state.catalog.clone().ok_or(ApiError::Unavailable(
+        "Pipelines are not configured on this server",
+    ))
+}
+
+fn client_ip(
+    headers: &HeaderMap,
+    connect: Option<&ConnectInfo<SocketAddr>>,
+    trust: bool,
+) -> Option<String> {
+    if trust
+        && let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+    {
+        return Some(ip.trim().to_string());
+    }
+    connect.map(|c| c.0.ip().to_string())
+}
+
+pub async fn create_source(State(state): State<Arc<AppState>>, request: Request) -> ApiResult {
+    let (parts, body) = request.into_parts();
+    let ctx = authorize(&state, &parts.headers, Scope::Admin).await?;
+    let body = read_body(body).await?;
+    let req = parse_json::<CreateSource>(&body).map_err(ApiError::Validation)?;
+    let grpc = state.internal(
+        req.into_proto(),
+        &ctx,
+        "catalog",
+        request_id(&parts.headers),
+    )?;
+    let source = catalog(&state)?.create_source(grpc).await?.into_inner();
+    let ip = client_ip(
+        &parts.headers,
+        parts.extensions.get(),
+        state.settings.trust_proxy_headers,
+    );
+    state
+        .audit(&ctx, "source.create", Some(&source.id), ip)
+        .await;
+    Ok((StatusCode::CREATED, Json(source_json(&source))).into_response())
+}
+
+pub async fn create_pipeline(State(state): State<Arc<AppState>>, request: Request) -> ApiResult {
+    let (parts, body) = request.into_parts();
+    let ctx = authorize(&state, &parts.headers, Scope::Admin).await?;
+    let body = read_body(body).await?;
+    let req = parse_json::<CreatePipeline>(&body).map_err(ApiError::Validation)?;
+    let grpc = state.internal(
+        req.into_proto(),
+        &ctx,
+        "catalog",
+        request_id(&parts.headers),
+    )?;
+    let pipeline = catalog(&state)?.create_pipeline(grpc).await?.into_inner();
+    let ip = client_ip(
+        &parts.headers,
+        parts.extensions.get(),
+        state.settings.trust_proxy_headers,
+    );
+    state
+        .audit(&ctx, "pipeline.create", Some(&pipeline.id), ip)
+        .await;
+    Ok((StatusCode::CREATED, Json(pipeline_json(&pipeline))).into_response())
+}
+
+fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
+    uuid::Uuid::parse_str(id).map(|_| ()).map_err(|_| {
+        ApiError::Validation(vec![FieldError {
+            loc: vec!["path".into(), field.into()],
+            msg: "Input should be a valid UUID".into(),
+            kind: "uuid_parsing",
+        }])
+    })
+}
+
+pub async fn request_run(
+    State(state): State<Arc<AppState>>,
+    Path(pipeline_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Run).await?;
+    check_id(&pipeline_id, "pipeline_id")?;
+    let req = catalog_pb::RequestRunRequest {
+        pipeline_id,
+        requested_by: ctx.subject.clone(),
+    };
+    let grpc = state.internal(req, &ctx, "catalog", request_id(&headers))?;
+    let run = catalog(&state)?.request_run(grpc).await?.into_inner();
+    Ok((StatusCode::ACCEPTED, Json(run_json(&run))).into_response())
+}
+
+pub async fn get_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
+    check_id(&run_id, "run_id")?;
+    let grpc = state.internal(
+        catalog_pb::GetRunRequest { run_id },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let run = catalog(&state)?.get_run(grpc).await?.into_inner();
+    Ok(Json(run_json(&run)).into_response())
+}
+
+pub async fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "detail": "Not Found" })),
+    )
+        .into_response()
+}
+
+pub async fn method_not_allowed() -> Response {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        Json(json!({ "detail": "Method Not Allowed" })),
+    )
+        .into_response()
+}

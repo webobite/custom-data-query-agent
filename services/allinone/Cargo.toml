@@ -1,0 +1,24 @@
+[package]
+name = "cdq-allinone"
+description = "Every service in one process, for small hosts and local use."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "cdq-allinone"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+cdq-catalog.workspace = true
+cdq-common.workspace = true
+cdq-gateway.workspace = true
+cdq-query.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

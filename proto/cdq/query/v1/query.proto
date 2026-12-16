@@ -1,0 +1,111 @@
+syntax = "proto3";
+
+// The query service: read-only lookups over the data the lake holds.
+// Only the gateway calls it. Every call carries a signed internal token in
+// the "authorization" metadata (see crates/common/src/internal_auth.rs).
+package cdq.query.v1;
+
+service QueryService {
+  // Run a structured filter query. The request is already validated by the
+  // gateway, and the query service validates it again.
+  rpc RunQuery(RunQueryRequest) returns (RunQueryResponse);
+  // Columns, row count and known values, so clients can ground a model.
+  rpc DescribeTable(DescribeTableRequest) returns (DescribeTableResponse);
+  // Whether data is loaded, and how many rows. Used by /health and /ready.
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+enum SortField {
+  SORT_FIELD_UNSPECIFIED = 0;
+  SORT_FIELD_ID = 1;
+  SORT_FIELD_NAME = 2;
+  SORT_FIELD_DEPARTMENT = 3;
+  SORT_FIELD_ROLE = 4;
+  SORT_FIELD_STATUS = 5;
+  SORT_FIELD_PROJECT_HOURS = 6;
+  SORT_FIELD_JOIN_DATE = 7;
+}
+
+enum SortOrder {
+  SORT_ORDER_UNSPECIFIED = 0;
+  SORT_ORDER_ASC = 1;
+  SORT_ORDER_DESC = 2;
+}
+
+// One or more literal values. Matching is case-insensitive.
+message TextFilter {
+  repeated string values = 1;
+}
+
+message Filters {
+  TextFilter name = 1;
+  TextFilter department = 2;
+  // Role matches when it contains any value as literal text.
+  TextFilter role = 3;
+  TextFilter status = 4;
+}
+
+message NumberRange {
+  optional double gt = 1;
+  optional double gte = 2;
+  optional double lt = 3;
+  optional double lte = 4;
+}
+
+// Dates are ISO 8601 calendar dates, YYYY-MM-DD.
+message DateRange {
+  optional string after = 1;
+  optional string before = 2;
+  optional string gte = 3;
+  optional string lte = 4;
+}
+
+message Ranges {
+  NumberRange project_hours = 1;
+  DateRange join_date = 2;
+}
+
+message Sort {
+  SortField field = 1;
+  SortOrder order = 2;
+}
+
+message RunQueryRequest {
+  Filters filters = 1;
+  Ranges ranges = 2;
+  // Case-insensitive literal search across the text columns.
+  optional string search = 3;
+  Sort sort = 4;
+  uint32 limit = 5;
+  uint32 offset = 6;
+}
+
+message RunQueryResponse {
+  // The page of rows as a JSON array of objects. Rows are dynamic, so they
+  // travel as JSON rather than as a fixed message.
+  bytes rows_json = 1;
+  uint64 total_matches = 2;
+}
+
+message DescribeTableRequest {}
+
+message StringList {
+  repeated string values = 1;
+}
+
+message DescribeTableResponse {
+  repeated string columns = 1;
+  uint64 records = 2;
+  map<string, StringList> values = 3;
+  optional string join_date_min = 4;
+  optional string join_date_max = 5;
+  optional double project_hours_min = 6;
+  optional double project_hours_max = 7;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  bool ready = 1;
+  uint64 records = 2;
+}

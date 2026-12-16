@@ -1,0 +1,53 @@
+# cargo-deny: which licenses, sources and crates the Rust services may use.
+# Run with `cargo deny check`.
+
+[graph]
+all-features = false
+
+[advisories]
+# Fail on known vulnerabilities and on unmaintained or yanked crates.
+yanked = "deny"
+unmaintained = "workspace"
+ignore = [
+    # chrono: marked unmaintained, with no fixed release. DuckDB, Arrow and
+    # sqlx depend on it, so it cannot be removed yet. No known vulnerability.
+    # Review when those crates move to jiff or time.
+    { id = "RUSTSEC-2026-0543", reason = "transitive through duckdb, arrow and sqlx; no vulnerability" },
+    # curve25519-dalek 4.1.3 (through async-nats' nkeys): the bug is only in
+    # the AVX-512 backend, which 4.x enables only on a nightly compiler. These
+    # services build on stable, so the affected code is not compiled in.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly in 4.x; built on stable" },
+]
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+    "MPL-2.0",
+    "OpenSSL",
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

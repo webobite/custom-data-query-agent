@@ -140,11 +140,23 @@ custom-data-query-agent/
 │   │   └── index.ts          # Main application entry point
 │   └── package.json
 │
-└── mcp-server-python/      # Python FastAPI backend
-    ├── data/               # Sample data files
-    ├── main.py             # FastAPI application
-    └── requirements.txt    # Python dependencies
+├── mcp-server-python/      # Python FastAPI backend (the deployed server today)
+│   ├── data/               # Sample data files
+│   ├── main.py             # FastAPI application
+│   └── requirements.txt    # Python dependencies
+│
+├── proto/, crates/, services/  # Rust rebuild: gateway, query and catalog services
+├── parity/                 # Runs the Python tests against the Rust services
+└── docker/, docker-compose.yml # Rust images and the local stack
 ```
+
+### Rust rebuild (in progress)
+
+The Rust services are being built beside the Python server, phase by phase.
+Phase 0 adds a gateway that serves the same API, a DuckDB query service, a
+Postgres catalog, NATS events through an outbox, per-user API keys and an
+all-in-one binary. See [docs/rust-services.md](docs/rust-services.md) for how
+to run them, every setting, and the setup that is yours to do.
 
 ## 🔧 Configuration
 
@@ -178,7 +190,10 @@ Everything is set with environment variables. Nothing secret lives in the code.
 
 GitHub Actions in `.github/workflows`:
 - **CI** (every push and pull request): ruff lint and format check, pytest, `pip-audit`, TypeScript type-check, build and tests, `npm audit`, and a Docker build with a smoke test.
-- **CodeQL**: static security analysis for Python and TypeScript.
+- **Rust** (every push and pull request): rustfmt, clippy, tests per crate with Postgres and NATS, the Python suite run against the Rust gateway (separate services and all-in-one), `cargo deny`, `cargo audit`, protobuf lint and breaking-change check, and an image build with a smoke test.
+- **CodeQL**: static security analysis for Python, TypeScript and Rust.
+
+Every action is pinned to a full commit SHA; Dependabot keeps the pins, Cargo, pip, npm and Docker dependencies current.
 - **Deploy** (after CI passes on `main`, or by hand): publishes the server image to `ghcr.io/<owner>/custom-data-query-agent/query-server` and triggers a Render deploy through the `RENDER_DEPLOY_HOOK_URL` secret, then waits for `/health` at the `RENDER_SERVICE_URL` variable.
 
 `render.yaml` describes a free Render web service built from `mcp-server-python/Dockerfile`, with a generated `API_KEY`.
