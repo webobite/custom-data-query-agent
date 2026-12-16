@@ -238,9 +238,7 @@ jobs:
   image:
     name: Container (build and smoke test)
     runs-on: ubuntu-latest
-    # Two release builds, each compiling DuckDB from C++ source. Phase 1 took
-    # about 28 minutes; Phase 2's tracing and HTTP crates add a few more.
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -266,8 +264,15 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ask \
             -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
             -d '{"sql":"DELETE FROM employees"}')" = "422"
-      - name: Build the lake writer image (fetches the DuckDB extensions)
-        run: DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg SERVICE=lakewriter -t cdq-lakewriter:ci .
+      - name: Check the image ships the DuckDB lake extensions
+        run: |
+          docker create --name ext cdq-allinone:ci >/dev/null
+          docker cp ext:/app/duckdb-extensions ./duckdb-extensions
+          docker rm ext >/dev/null
+          for e in ducklake postgres_scanner httpfs; do
+            test -s "duckdb-extensions/v2.0.1/linux_amd64/$e.duckdb_extension"
+          done
+          ls -l duckdb-extensions/v2.0.1/linux_amd64
       - name: Show container logs on failure
         if: failure()
         run: docker logs cdq || true
