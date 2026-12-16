@@ -13,6 +13,11 @@ commits the passing rows to DuckLake tables (Parquet files in a folder or a
 bucket, with the table versions kept in Postgres). Each step talks to the
 next through NATS events, and each one is safe to stop at any moment.
 
+Phase 2 adds Postgres and REST sources with incremental loads (each run reads
+only what is new since the last committed run), backfills, schedules run by
+the catalog itself, automatic retries, dead letters, alerts to a webhook,
+table rollbacks, Prometheus metrics and OpenTelemetry traces.
+
 ## Layout
 
 ```
@@ -21,12 +26,12 @@ crates/contracts           generated Rust code for the contracts
 crates/common              settings, logging, tenancy, internal tokens, database setup
 crates/outbox              transactional outbox, relay to NATS JetStream, consumers, processed-event table
 crates/storage             one object store API for a local folder, S3 or GCS
-crates/connectors          the Connector trait; the files and S3 connector (CSV and Parquet)
+crates/connectors          the Connector trait; files and S3 (CSV and Parquet), Postgres and REST connectors
 services/query             DuckDB over the data file; gRPC only
 services/catalog           sources, pipelines, schedules and run records; publishes run.requested.<tenant>
 services/ingest            reads a source and stages the rows as Parquet
 services/quality           types and checks the rows (Polars), keeps rejected rows
-services/lakewriter        commits passing rows to DuckLake, once per run
+services/lakewriter        commits passing rows to DuckLake, once per run; table rollbacks
 services/gateway           the only public service: HTTP API, API keys, scopes, rate limits
 services/allinone          every service in one process
 parity/                    runs the unchanged Python test suite against the Rust services
@@ -162,13 +167,57 @@ New routes:
 | `GET /v1/runs/{id}` | read | A run record: status, rows read, loaded and rejected, the error and the lake snapshot |
 | `GET /v1/tables/{table}/rejects?run_id=&limit=` | read | Rejected rows with the checks they failed (newest first, at most 1000) |
 | `POST /v1/schedules/run-due` | run | Starts every scheduled pipeline whose cron time has come; each due time starts at most one run |
+| `GET /v1/pipelines?limit=&page_token=` | read | Pipelines with their cursor, retry settings, last run and next scheduled time |
+| `GET /v1/pipelines/{id}` | read | One pipeline, the same shape |
+| `GET /v1/runs?pipeline_id=&status=&limit=&page_token=` | read | Runs, newest first. `next_page_token` in the answer fetches the next page |
+| `POST /v1/runs/{id}/retry` | run | Starts a new try of a failed run (with the same backfill range, if it had one). Each run can be retried once; retry the newest try to go again |
+| `POST /v1/tables/{table}/rollback` | admin | `{"snapshot_id": N}`. Puts the table back as it was at that snapshot, as a new snapshot, so nothing is lost and a rollback can itself be undone. Answers 202 with the rollback record; one rollback per table at a time |
+| `GET /v1/rollbacks/{id}` | read | A rollback record: `requested`, `done` (with the new snapshot and row count) or `failed` (with the reason) |
+| `GET /v1/dead-letters?limit=` | admin | Events a service gave up on after every try, newest first, with the error |
+| `GET /v1/alerts?limit=` | admin | Alerts raised (failed runs, dead letters, high reject rates, failed rollbacks), and whether the webhook took them |
+| `GET /metrics` | bearer `METRICS_TOKEN` | Prometheus metrics for the gateway. Answers 404 unless `METRICS_TOKEN` is set |
+
+`POST /v1/pipelines/{id}/runs` takes an optional body. With none, it is a
+normal run. `{"backfill": true, "from": "2026-01-01", "to": "2026-01-31"}`
+reloads a range of cursor values (both ends included, either may be left
+out) without moving the pipeline's stored cursor.
+
+`POST /v1/pipelines` also takes `"cursor_column"`, `"max_retries"` (0 to 10,
+default 0) and `"retry_delay_secs"` (10 to 86400, default 300).
 
 ### Pipeline settings
 
 * **Source settings.** `file`: `{"path": "relative/to/FILE_SOURCE_ROOT.csv"}`.
   `s3`: `{"url": "s3://bucket/key.csv"}` or `gs://...`. Both take `"format":
-  "csv"|"parquet"`, `"delimiter"` and `"has_header"`. Postgres and REST
-  sources arrive in a later phase and are refused for now.
+  "csv"|"parquet"`, `"delimiter"` and `"has_header"`. These are read whole
+  on every run.
+  `postgres`: `{"url_env": "CDQ_SECRET_SHOP_DB", "schema": "public", "table":
+  "orders", "columns": ["id", "amount", "updated_at"]}`. `url_env` names an
+  environment variable on the ingest service that holds the connection URL;
+  it must start with `CDQ_SECRET_`, so a source cannot read the service's own
+  `DATABASE_URL` or other settings. `schema` defaults to `public` and
+  `columns` to every column. The read is one read-only transaction.
+  `rest`: `{"url": "https://api.example.com/v1/orders", "records_path":
+  "/data", "query": {...}, "token_env": "CDQ_SECRET_SHOP_API", "pagination":
+  {...}, "cursor_param": "updated_since"}`. `records_path` is a JSON pointer
+  to the records array. `pagination` is `{"type": "none"}` (default),
+  `{"type": "page", "param": "page", "start": 1, "size_param": "per_page",
+  "size": 100}` or `{"type": "next_link", "pointer": "/links/next"}`.
+  `token_env` (also `CDQ_SECRET_` only) is sent as a bearer token. Only
+  `https` URLs on public addresses are allowed, and redirects and next links
+  must stay on the same host.
+* **Incremental loads.** Give a `postgres` or `rest` pipeline a
+  `cursor_column`: a column that only grows, such as an id or an
+  `updated_at` stamp. Each run then reads only rows past the cursor the last
+  committed run stopped at, and the new cursor is stored when the run
+  commits, never before. A backfill reads its own range and leaves the
+  stored cursor alone. Two runs of one pipeline at the same time may read the
+  same rows; with `write_mode: "merge"` that is harmless.
+* **Retries.** With `max_retries` above 0, a run that failed because its
+  source stayed unreachable through every try is started again by the
+  catalog after `retry_delay_secs`, doubling each time (at most a day).
+  Failures that will not pass on their own (bad settings, failed checks) are
+  not retried by themselves; `POST /v1/runs/{id}/retry` starts one by hand.
 * **Columns.** Name to type: `string`, `bigint`, `double`, `boolean`, `date`,
   `timestamp`. A value that does not convert fails the `type(column)` check.
   Columns not listed are dropped. With no columns at all, every column is
@@ -177,11 +226,46 @@ New routes:
   `accepted_values` (with `"values": [...]`), `range` (with `"min"` and/or
   `"max"`), `max_length` (with `"max"`). A `merge` pipeline also checks that
   its key is present and unique.
-* **Schedule.** A five-field cron expression in UTC. The GitHub workflow
-  `scheduled-runs.yml` calls `/v1/schedules/run-due` every 15 minutes; a
-  missed time runs once when the next call comes.
+* **Schedule.** A five-field cron expression in UTC. The catalog checks
+  for due pipelines every `SCHEDULER_INTERVAL_SECS` (30 by default) and
+  starts each due time once, even with several catalogs running. A missed
+  time runs once when the catalog is back. The GitHub workflow
+  `scheduled-runs.yml` still calls `/v1/schedules/run-due` every 15 minutes,
+  which helps on a free host that sleeps; set `SCHEDULER_INTERVAL_SECS=0` to
+  leave scheduling to it alone.
 
 Keys are sent as `X-API-Key: ...` or `Authorization: Bearer ...`.
+
+## Operations
+
+* **Dead letters.** When a service has tried an event `EVENT_MAX_DELIVER`
+  times, it copies it to the `CDQ_DEAD_LETTERS` stream (subject
+  `dlq.<service>.<original subject>`, kept 30 days) before giving up. The
+  catalog records each one in `catalog.dead_letters`, marks the run failed
+  and raises an alert. `GET /v1/dead-letters` lists them.
+* **Alerts.** The catalog raises one alert per run and kind: `run_failed`,
+  `dead_letter`, `high_reject_rate` (more than `ALERT_REJECT_FRACTION` of
+  rows rejected, 10% by default) and `rollback_failed`. With
+  `ALERT_WEBHOOK_URL` set, it POSTs each one as JSON (`id`, `kind`, `message`,
+  `tenant_id`, `run_id`, `pipeline_id`, `created_at`, and `text` for Slack
+  incoming webhooks), with an `Idempotency-Key` header and
+  `Authorization: Bearer ALERT_WEBHOOK_TOKEN` if that is set. A webhook that
+  fails is tried again with growing waits, up to 10 times, so it may receive
+  the same alert twice; use the key to drop repeats.
+* **Rollbacks.** `POST /v1/tables/{table}/rollback` with a snapshot id from
+  a committed run of that table (see `GET /v1/runs`) or from an earlier
+  rollback. The lake writer writes the old rows as a new snapshot, so the
+  history stays and the rollback can be undone the same way.
+* **Metrics.** Each service serves Prometheus metrics at `METRICS_ADDR`
+  (for example `0.0.0.0:9464`) when set. The gateway serves its own at
+  `GET /metrics` behind `METRICS_TOKEN` instead, since it is public. Names
+  start with `cdq_`: events handled and dead-lettered, outbox relay counts,
+  runs started, alerts, rollbacks, rows read and rejected, and HTTP
+  requests and their duration by route.
+* **Tracing.** With `OTEL_EXPORTER_OTLP_ENDPOINT` set (any OTLP/gRPC
+  collector, such as Grafana Cloud, Honeycomb or a local Jaeger), every
+  service sends traces. A trace follows a run from the gateway through the
+  catalog, NATS (in a `traceparent` header) and each pipeline service.
 
 ## API keys
 
@@ -228,11 +312,21 @@ Keys are sent as `X-API-Key: ...` or `Authorization: Bearer ...`.
 | `TRUST_PROXY_HEADERS` | gateway | `false` | Use `X-Forwarded-For` for rate limits; only behind a proxy that sets it (Render does) |
 | `ALLOWED_ORIGINS` | gateway | empty | CORS origins |
 | `LOG_LEVEL`, `LOG_FORMAT` | all | `info`, `pretty` | `LOG_FORMAT=json` for hosts that collect logs |
+| `CDQ_SECRET_*` | ingest | not set | Connection URLs and API tokens for `postgres` and `rest` sources, named by the source's `url_env` or `token_env`. Keep them as host or GitHub secrets |
+| `POSTGRES_SOURCE_MAX_ROWS`, `POSTGRES_SOURCE_TIMEOUT_SECS` | ingest | `1000000`, `300` | Largest Postgres read, and its statement timeout |
+| `REST_SOURCE_MAX_PAGES`, `REST_SOURCE_TIMEOUT_SECS` | ingest | `1000`, `30` | Most pages per REST read, and the time limit per request. `SOURCE_MAX_BYTES` limits each response |
+| `REST_ALLOW_HTTP`, `REST_ALLOW_PRIVATE_HOSTS`, `REST_USE_PROXY` | ingest | `false` | Only for local testing: plain `http`, private addresses, and the system proxy |
+| `SCHEDULER_INTERVAL_SECS` | catalog | `30` | How often the catalog starts due scheduled runs and retries. `0` turns its scheduler off |
+| `ALERT_WEBHOOK_URL`, `ALERT_WEBHOOK_TOKEN` | catalog | not set | Where alerts are POSTed, and an optional bearer token for it |
+| `ALERT_REJECT_FRACTION` | catalog | `0.1` | Share of rejected rows that raises a `high_reject_rate` alert |
+| `METRICS_ADDR` | every service but the gateway | not set | Address for the Prometheus metrics endpoint |
+| `METRICS_TOKEN` | gateway | not set | Bearer token for `GET /metrics`; without it the route answers 404 |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_SERVICE_NAME` | all | not set, `cdq-<service>` | Send traces to an OTLP/gRPC collector. Other `OTEL_*` variables (headers, sampling) work as usual |
 | `CDQ_ENABLE_TEST_FAULTS`, `CDQ_TEST_CRASH_AT` | gateway, pipeline services | `false`, not set | Only for the parity and end-to-end tests. Never in production |
 
 ## Setup that is yours to do
 
-Nothing in Phase 0 or Phase 1 needs a paid service or a new account, and
+Nothing in Phases 0 to 2 needs a paid service or a new account, and
 nothing has been created for you. When you want the database and events on a
 host:
 
@@ -271,3 +365,15 @@ host:
 Deployment (`deploy.yml`, `render.yaml`) still builds and ships the Python
 server. Switching Render to the Rust image is a separate, deliberate step
 once the parity check is green.
+6. **Source credentials.** For each `postgres` or `rest` source, add its
+   connection URL or API token to the ingest service as a secret named
+   `CDQ_SECRET_<SOMETHING>`, and put that name in the source's `url_env` or
+   `token_env`. Use a database user that can only read the tables it needs.
+7. **Alerts (optional).** Create an incoming webhook where you want alerts
+   (a Slack incoming webhook works as is) and set it as the catalog's
+   `ALERT_WEBHOOK_URL` secret.
+8. **Tracing and metrics (optional).** For traces, sign up for a collector
+   with a free tier yourself (Grafana Cloud, Honeycomb) and set
+   `OTEL_EXPORTER_OTLP_ENDPOINT` and its `OTEL_EXPORTER_OTLP_HEADERS` as
+   secrets. For gateway metrics, generate `METRICS_TOKEN` with
+   `openssl rand -hex 32`.

@@ -22,6 +22,14 @@ pub const RUNS_STREAM: &str = "CDQ_RUNS";
 /// The stream that holds batch events (`batch.staged.<tenant>`,
 /// `batch.passed.<tenant>`, `batch.committed.<tenant>`).
 pub const BATCHES_STREAM: &str = "CDQ_BATCHES";
+/// The stream that holds table events (`table.rollback.<tenant>`,
+/// `table.rolled_back.<tenant>`).
+pub const TABLES_STREAM: &str = "CDQ_TABLES";
+/// The stream that holds events no consumer could handle after every
+/// delivery: `dlq.<consumer>.<original subject>`, with the reason in headers.
+pub const DEAD_LETTER_STREAM: &str = "CDQ_DEAD_LETTERS";
+/// Subject prefix of dead letters.
+pub const DEAD_LETTER_PREFIX: &str = "dlq";
 /// How long JetStream remembers a message id to drop a repeat.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
@@ -76,6 +84,26 @@ pub async fn ensure_streams(js: &jetstream::Context) -> anyhow::Result<()> {
         subjects: vec!["batch.>".to_string()],
         duplicate_window: DUPLICATE_WINDOW,
         max_age: Duration::from_secs(7 * 24 * 3600),
+        storage: stream::StorageType::File,
+        ..Default::default()
+    })
+    .await?;
+    js.get_or_create_stream(stream::Config {
+        name: TABLES_STREAM.to_string(),
+        subjects: vec!["table.>".to_string()],
+        duplicate_window: DUPLICATE_WINDOW,
+        max_age: Duration::from_secs(7 * 24 * 3600),
+        storage: stream::StorageType::File,
+        ..Default::default()
+    })
+    .await?;
+    js.get_or_create_stream(stream::Config {
+        name: DEAD_LETTER_STREAM.to_string(),
+        subjects: vec![format!("{DEAD_LETTER_PREFIX}.>")],
+        duplicate_window: DUPLICATE_WINDOW,
+        // Kept longer than the other streams so an operator can look into
+        // them; the catalog also records each one.
+        max_age: Duration::from_secs(30 * 24 * 3600),
         storage: stream::StorageType::File,
         ..Default::default()
     })

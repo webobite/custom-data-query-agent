@@ -64,6 +64,10 @@ impl Relay {
             headers.insert(async_nats::header::NATS_MESSAGE_ID, id.to_string().as_str());
             if let Some(trace) = &trace_id {
                 headers.insert("Cdq-Trace-Id", trace.as_str());
+                headers.insert(
+                    "traceparent",
+                    cdq_common::telemetry::traceparent_for(trace, &id).as_str(),
+                );
             }
             let result = async {
                 let ack = self
@@ -84,8 +88,10 @@ impl Relay {
                         .execute(&mut *tx)
                         .await?;
                     sent += 1;
+                    metrics::counter!("cdq_outbox_published_total").increment(1);
                 }
                 Err(err) => {
+                    metrics::counter!("cdq_outbox_publish_failures_total").increment(1);
                     // Keep the rows sent so far, record the failure and stop
                     // this batch; the next poll tries again.
                     sqlx::query(
@@ -104,10 +110,29 @@ impl Relay {
         Ok(sent)
     }
 
+    /// Unsent rows and the age of the oldest, for the backlog gauges.
+    async fn record_backlog(&self) {
+        let row: Result<(i64, Option<f64>), _> = sqlx::query_as(
+            "SELECT count(*), EXTRACT(EPOCH FROM now() - min(created_at))::float8 \
+             FROM outbox WHERE published_at IS NULL",
+        )
+        .fetch_one(&self.pool)
+        .await;
+        if let Ok((count, age)) = row {
+            metrics::gauge!("cdq_outbox_backlog").set(count as f64);
+            metrics::gauge!("cdq_outbox_oldest_unsent_seconds").set(age.unwrap_or(0.0));
+        }
+    }
+
     /// Runs until `shutdown` changes to `true`.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         let mut backoff = self.settings.poll_interval;
+        let mut last_backlog = std::time::Instant::now() - Duration::from_secs(60);
         loop {
+            if last_backlog.elapsed() >= Duration::from_secs(15) {
+                self.record_backlog().await;
+                last_backlog = std::time::Instant::now();
+            }
             let wait = match self.send_batch().await {
                 Ok(n) if n as i64 >= self.settings.batch_size => Duration::ZERO,
                 Ok(_) => {

@@ -61,13 +61,17 @@ enum KeysCommand {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     cdq_common::telemetry::init("gateway");
+    cdq_common::telemetry::serve_metrics_from_env()?;
     let settings = Settings::from_env()?;
     match cli.command.unwrap_or(Command::Serve) {
         Command::Serve => {
             let key = InternalKey::from_env()?;
             let listener = tokio::net::TcpListener::bind(&settings.bind).await?;
             tracing::info!(addr = %settings.bind, "gateway listening");
-            cdq_gateway::serve(settings, key, listener, cdq_common::shutdown::signal()).await
+            let result =
+                cdq_gateway::serve(settings, key, listener, cdq_common::shutdown::signal()).await;
+            cdq_common::telemetry::shutdown();
+            result
         }
         Command::Migrate => {
             cdq_gateway::open_database(&settings).await?;

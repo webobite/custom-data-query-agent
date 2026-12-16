@@ -69,6 +69,12 @@ impl AppState {
         if let Some(id) = request_id.and_then(|id| id.parse().ok()) {
             request.metadata_mut().insert("x-request-id", id);
         }
+        // Joins the internal call to this request's trace.
+        if let Some(parent) =
+            cdq_common::telemetry::current_traceparent().and_then(|t| t.parse().ok())
+        {
+            request.metadata_mut().insert("traceparent", parent);
+        }
         self.key
             .attach(request, ctx, audience)
             .map_err(|_| ApiError::Internal)
@@ -174,14 +180,28 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/query", post(routes::query))
         .route("/v1/schema", get(routes::schema))
         .route("/v1/sources", post(routes::create_source))
-        .route("/v1/pipelines", post(routes::create_pipeline))
+        .route(
+            "/v1/pipelines",
+            post(routes::create_pipeline).get(routes::list_pipelines),
+        )
+        .route("/v1/pipelines/{pipeline_id}", get(routes::get_pipeline))
         .route(
             "/v1/pipelines/{pipeline_id}/runs",
             post(routes::request_run),
         )
+        .route("/v1/runs", get(routes::list_runs))
         .route("/v1/runs/{run_id}", get(routes::get_run))
+        .route("/v1/runs/{run_id}/retry", post(routes::retry_run))
         .route("/v1/tables/{table}/rejects", get(routes::list_rejects))
+        .route(
+            "/v1/tables/{table}/rollback",
+            post(routes::request_rollback),
+        )
+        .route("/v1/rollbacks/{rollback_id}", get(routes::get_rollback))
+        .route("/v1/dead-letters", get(routes::list_dead_letters))
+        .route("/v1/alerts", get(routes::list_alerts))
         .route("/v1/schedules/run-due", post(routes::run_due))
+        .route("/metrics", get(routes::metrics))
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
         .layer(axum::middleware::from_fn_with_state(
@@ -196,7 +216,8 @@ pub fn router(state: Arc<AppState>) -> Router {
                 response
             },
         ))
-        .layer(axum::middleware::from_fn(limits::body_limit_and_headers));
+        .layer(axum::middleware::from_fn(limits::body_limit_and_headers))
+        .layer(axum::middleware::from_fn(http_metrics));
 
     let origins: Vec<HeaderValue> = state
         .settings
@@ -220,6 +241,27 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(PropagateRequestIdLayer::new(x_request_id.clone()))
         .layer(SetRequestIdLayer::new(x_request_id, MakeRequestUuid))
         .with_state(state)
+}
+
+/// Counts requests and times them, by route pattern (never the raw path,
+/// which would hold ids) and status.
+async fn http_metrics(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(|| "unmatched".to_string(), |p| p.as_str().to_string());
+    let method = request.method().as_str().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    let status = response.status().as_u16().to_string();
+    metrics::counter!("cdq_http_requests_total", "method" => method.clone(), "route" => route.clone(), "status" => status)
+        .increment(1);
+    metrics::histogram!("cdq_http_request_seconds", "method" => method, "route" => route)
+        .record(started.elapsed().as_secs_f64());
+    response
 }
 
 /// Serves HTTP on `listener` until `shutdown` resolves.

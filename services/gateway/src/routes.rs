@@ -22,7 +22,8 @@ use crate::error::{ApiError, FieldError};
 use crate::limits::read_body;
 use crate::model::{QueryRequest, parse_json};
 use crate::pipelines::{
-    CreatePipeline, CreateSource, pipeline_json, reject_json, run_json, source_json,
+    CreatePipeline, CreateSource, StartRollback, StartRun, alert_json, dead_letter_json,
+    pipeline_json, reject_json, rollback_json, run_json, source_json,
 };
 
 type ApiResult = Result<Response, ApiError>;
@@ -280,20 +281,281 @@ fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
     })
 }
 
+/// Starts a run. The optional body asks for a backfill:
+/// `{"backfill": true, "from": "...", "to": "..."}`.
 pub async fn request_run(
+    State(state): State<Arc<AppState>>,
+    Path(pipeline_id): Path<String>,
+    request: Request,
+) -> ApiResult {
+    let (parts, body) = request.into_parts();
+    let ctx = authorize(&state, &parts.headers, Scope::Run).await?;
+    check_id(&pipeline_id, "pipeline_id")?;
+    let body = read_body(body).await?;
+    let start = parse_json::<StartRun>(&body).map_err(ApiError::Validation)?;
+    let req = catalog_pb::RequestRunRequest {
+        pipeline_id,
+        requested_by: ctx.subject.clone(),
+        backfill: start.backfill,
+        backfill_from: start.from,
+        backfill_to: start.to,
+    };
+    let grpc = state.internal(req, &ctx, "catalog", request_id(&parts.headers))?;
+    let run = catalog(&state)?.request_run(grpc).await?.into_inner();
+    Ok((StatusCode::ACCEPTED, Json(run_json(&run))).into_response())
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunsQuery {
+    pipeline_id: Option<String>,
+    status: Option<String>,
+    limit: Option<u32>,
+    page_token: Option<String>,
+}
+
+/// Run history, newest first. Pass `next_page_token` back as `page_token`
+/// for the next page.
+pub async fn list_runs(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<RunsQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
+    let Query(query) = query.map_err(|_| {
+        query_error("Use pipeline_id, status, limit (1 to 200) and page_token only")
+    })?;
+    if let Some(id) = &query.pipeline_id {
+        check_id(id, "pipeline_id")?;
+    }
+    let grpc = state.internal(
+        catalog_pb::ListRunsRequest {
+            pipeline_id: query.pipeline_id,
+            status: query.status,
+            limit: i32::try_from(query.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50),
+            page_token: query.page_token,
+        },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let out = catalog(&state)?.list_runs(grpc).await?.into_inner();
+    let runs: Vec<Value> = out.runs.iter().map(run_json).collect();
+    Ok(Json(json!({ "runs": runs, "next_page_token": out.next_page_token })).into_response())
+}
+
+/// Starts a new try of a failed run.
+pub async fn retry_run(
+    State(state): State<Arc<AppState>>,
+    Path(run_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Run).await?;
+    check_id(&run_id, "run_id")?;
+    let grpc = state.internal(
+        catalog_pb::RetryRunRequest {
+            run_id,
+            requested_by: ctx.subject.clone(),
+        },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let run = catalog(&state)?.retry_run(grpc).await?.into_inner();
+    Ok((StatusCode::ACCEPTED, Json(run_json(&run))).into_response())
+}
+
+pub async fn list_pipelines(State(state): State<Arc<AppState>>, headers: HeaderMap) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
+    let grpc = state.internal(
+        catalog_pb::ListPipelinesRequest {},
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let out = catalog(&state)?.list_pipelines(grpc).await?.into_inner();
+    let pipelines: Vec<Value> = out.pipelines.iter().map(pipeline_json).collect();
+    Ok(Json(json!({ "pipelines": pipelines })).into_response())
+}
+
+pub async fn get_pipeline(
     State(state): State<Arc<AppState>>,
     Path(pipeline_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult {
-    let ctx = authorize(&state, &headers, Scope::Run).await?;
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
     check_id(&pipeline_id, "pipeline_id")?;
-    let req = catalog_pb::RequestRunRequest {
-        pipeline_id,
-        requested_by: ctx.subject.clone(),
+    let grpc = state.internal(
+        catalog_pb::GetPipelineRequest { pipeline_id },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let pipeline = catalog(&state)?.get_pipeline(grpc).await?.into_inner();
+    Ok(Json(pipeline_json(&pipeline)).into_response())
+}
+
+/// Puts a table back to a snapshot one of its runs made. Answers at once;
+/// follow `GET /v1/rollbacks/{id}` for the outcome.
+pub async fn request_rollback(
+    State(state): State<Arc<AppState>>,
+    Path(table): Path<String>,
+    request: Request,
+) -> ApiResult {
+    let (parts, body) = request.into_parts();
+    let ctx = authorize(&state, &parts.headers, Scope::Admin).await?;
+    check_table(&table)?;
+    let body = read_body(body).await?;
+    let req = parse_json::<StartRollback>(&body).map_err(ApiError::Validation)?;
+    let grpc = state.internal(
+        catalog_pb::RequestRollbackRequest {
+            table: table.clone(),
+            snapshot_id: req.snapshot_id,
+            requested_by: ctx.subject.clone(),
+        },
+        &ctx,
+        "catalog",
+        request_id(&parts.headers),
+    )?;
+    let rollback = catalog(&state)?.request_rollback(grpc).await?.into_inner();
+    let ip = client_ip(
+        &parts.headers,
+        parts.extensions.get(),
+        state.settings.trust_proxy_headers,
+    );
+    state
+        .audit(
+            &ctx,
+            "table.rollback",
+            Some(&format!("{table}@{}", req.snapshot_id)),
+            ip,
+        )
+        .await;
+    Ok((StatusCode::ACCEPTED, Json(rollback_json(&rollback))).into_response())
+}
+
+pub async fn get_rollback(
+    State(state): State<Arc<AppState>>,
+    Path(rollback_id): Path<String>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Read).await?;
+    check_id(&rollback_id, "rollback_id")?;
+    let grpc = state.internal(
+        catalog_pb::GetRollbackRequest { rollback_id },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let rollback = catalog(&state)?.get_rollback(grpc).await?.into_inner();
+    Ok(Json(rollback_json(&rollback)).into_response())
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitQuery {
+    limit: Option<u32>,
+}
+
+fn limit_of(
+    query: Result<Query<LimitQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<i32, ApiError> {
+    let Query(query) = query.map_err(|_| query_error("Use limit (1 to 200) only"))?;
+    Ok(i32::try_from(query.limit.unwrap_or(50).clamp(1, 200)).unwrap_or(50))
+}
+
+/// Events that failed every delivery and were set aside.
+pub async fn list_dead_letters(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<LimitQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Admin).await?;
+    let limit = limit_of(query)?;
+    let grpc = state.internal(
+        catalog_pb::ListDeadLettersRequest { limit },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let out = catalog(&state)?.list_dead_letters(grpc).await?.into_inner();
+    let items: Vec<Value> = out.dead_letters.iter().map(dead_letter_json).collect();
+    Ok(Json(json!({ "dead_letters": items })).into_response())
+}
+
+pub async fn list_alerts(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<LimitQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Admin).await?;
+    let limit = limit_of(query)?;
+    let grpc = state.internal(
+        catalog_pb::ListAlertsRequest { limit },
+        &ctx,
+        "catalog",
+        request_id(&headers),
+    )?;
+    let out = catalog(&state)?.list_alerts(grpc).await?.into_inner();
+    let items: Vec<Value> = out.alerts.iter().map(alert_json).collect();
+    Ok(Json(json!({ "alerts": items })).into_response())
+}
+
+/// Prometheus metrics, only when `METRICS_TOKEN` is set and sent as a
+/// bearer token. Otherwise the route does not exist.
+pub async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let Some(token) = &state.settings.metrics_token else {
+        return not_found().await;
     };
-    let grpc = state.internal(req, &ctx, "catalog", request_id(&headers))?;
-    let run = catalog(&state)?.request_run(grpc).await?.into_inner();
-    Ok((StatusCode::ACCEPTED, Json(run_json(&run))).into_response())
+    let sent = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let same: bool = subtle_eq(sent.as_bytes(), token.as_bytes());
+    if !same {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "detail": "A valid metrics token is required" })),
+        )
+            .into_response();
+    }
+    (
+        [(http::header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+        cdq_common::telemetry::metrics_handle().render(),
+    )
+        .into_response()
+}
+
+/// Compares two byte strings in time that does not depend on where they
+/// differ.
+fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::Digest;
+    let (a, b) = (sha2::Sha256::digest(a), sha2::Sha256::digest(b));
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
+fn query_error(msg: &str) -> ApiError {
+    ApiError::Validation(vec![FieldError {
+        loc: vec!["query".into()],
+        msg: msg.into(),
+        kind: "value_error",
+    }])
+}
+
+fn check_table(table: &str) -> Result<(), ApiError> {
+    if cdq_common::pipeline::is_valid_ident(table) {
+        Ok(())
+    } else {
+        Err(ApiError::Validation(vec![FieldError {
+            loc: vec!["path".into(), "table".into()],
+            msg: "Table names are lower-case letters, digits and underscores".into(),
+            kind: "value_error",
+        }]))
+    }
 }
 
 pub async fn get_run(
@@ -328,20 +590,8 @@ pub async fn list_rejects(
     headers: HeaderMap,
 ) -> ApiResult {
     let ctx = authorize(&state, &headers, Scope::Read).await?;
-    let Query(query) = query.map_err(|_| {
-        ApiError::Validation(vec![FieldError {
-            loc: vec!["query".into()],
-            msg: "Use run_id and limit (1 to 1000) only".into(),
-            kind: "value_error",
-        }])
-    })?;
-    if !cdq_common::pipeline::is_valid_ident(&table) {
-        return Err(ApiError::Validation(vec![FieldError {
-            loc: vec!["path".into(), "table".into()],
-            msg: "Table names are lower-case letters, digits and underscores".into(),
-            kind: "value_error",
-        }]));
-    }
+    let Query(query) = query.map_err(|_| query_error("Use run_id and limit (1 to 1000) only"))?;
+    check_table(&table)?;
     if let Some(run_id) = &query.run_id {
         check_id(run_id, "run_id")?;
     }

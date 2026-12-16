@@ -15,6 +15,7 @@ name = "cdq-quality"
 path = "src/main.rs"
 
 [dependencies]
+metrics.workspace = true
 anyhow.workspace = true
 async-nats.workspace = true
 async-trait.workspace = true

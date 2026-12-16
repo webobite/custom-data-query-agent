@@ -13,11 +13,14 @@ use cdq_common::config::env_opt;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     cdq_common::telemetry::init("lakewriter");
+    cdq_common::telemetry::serve_metrics_from_env()?;
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None => {
             let settings = cdq_lakewriter::Settings::from_env()?;
-            cdq_lakewriter::serve(settings, cdq_common::shutdown::signal()).await
+            let result = cdq_lakewriter::serve(settings, cdq_common::shutdown::signal()).await;
+            cdq_common::telemetry::shutdown();
+            result
         }
         Some("install-extensions") => {
             cdq_lakewriter::lake::install_extensions(env_opt("LAKE_EXTENSION_DIR").as_deref())?;

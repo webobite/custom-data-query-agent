@@ -29,6 +29,7 @@ x-pipeline-env: &pipeline-env
   # The DuckLake catalog (which files make up each table version) lives in
   # Postgres, in its own schema.
   LAKE_CATALOG: ${LAKE_CATALOG:-postgres}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
 
 services:
   postgres:
@@ -69,6 +70,8 @@ services:
       CATALOG_GRPC_ADDR: 0.0.0.0:50052
       DATABASE_URL: postgres://cdq:cdq-local-only@postgres:5432/cdq
       NATS_URL: nats://nats:4222
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      ALERT_WEBHOOK_TOKEN: ${ALERT_WEBHOOK_TOKEN:-}
     depends_on:
       postgres: { condition: service_healthy }
       nats: { condition: service_healthy }
@@ -86,6 +89,7 @@ services:
       QUERY_GRPC_URL: http://query:50051
       CATALOG_GRPC_URL: http://catalog:50052
       QUALITY_GRPC_URL: http://quality:50053
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }
