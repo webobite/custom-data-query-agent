@@ -8,7 +8,7 @@
 # Behind a TLS-inspecting proxy, pass its CA as a build secret:
 #   --secret id=ca,src=/path/to/ca.crt
 
-ARG RUST_VERSION=1.94
+ARG RUST_VERSION=1.95
 FROM rust:${RUST_VERSION}-bookworm AS build
 ARG SERVICE=allinone
 ARG TARGETARCH

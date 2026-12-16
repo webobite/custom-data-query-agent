@@ -1,4 +1,4 @@
 # cargo audit settings. Keep in step with [advisories] ignore in deny.toml,
 # which explains each entry.
 [advisories]
-ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0620"]
+ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0620", "RUSTSEC-2026-0194", "RUSTSEC-2026-0195"]

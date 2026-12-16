@@ -18,7 +18,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/webobite/custom-data-query-agent"
 publish = false
@@ -62,9 +62,10 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 async-nats = "0.53.0"
 # Polars' Rust API changes between releases without deprecation, so it is
 # pinned to one exact version; Dependabot proposes upgrades one at a time.
+# Polars (through sysinfo 0.39) needs Rust 1.95, the workspace minimum.
 polars = { version = "=0.55.2", default-features = false, features = ["lazy", "csv", "parquet", "dtype-date", "dtype-datetime", "is_in", "is_unique", "concat_str", "strings", "temporal", "cum_agg"] }
 # One API for local files, Amazon S3 (and S3-compatible stores) and Google
-# Cloud Storage. 0.14.3 needs Rust 1.95; the workspace builds on 1.94.
+# Cloud Storage.
 object_store = { version = "=0.14.2", default-features = false, features = ["aws", "gcp", "fs"] }
 
 # Security

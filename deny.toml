@@ -17,6 +17,14 @@ ignore = [
     # the AVX-512 backend, which 4.x enables only on a nightly compiler. These
     # services build on stable, so the affected code is not compiled in.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend needs nightly in 4.x; built on stable" },
+    # quick-xml 0.39.4 (through object_store 0.13, which Polars 0.55 pulls in
+    # for its own cloud reader). No Polars release uses a fixed object_store
+    # yet. These services never give Polars a URL: connectors fetch bytes with
+    # object_store 0.14 (quick-xml 0.41, fixed) and Polars parses them from
+    # memory, so the affected XML parsing is never reached. Remove when Polars
+    # moves to object_store 0.14.
+    { id = "RUSTSEC-2026-0194", reason = "only in Polars' unused object_store 0.13 cloud reader; we pass Polars bytes, never URLs" },
+    { id = "RUSTSEC-2026-0195", reason = "only in Polars' unused object_store 0.13 cloud reader; we pass Polars bytes, never URLs" },
 ]
 
 [licenses]
