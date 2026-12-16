@@ -7,7 +7,7 @@ members = [
     "crates/storage",
     "crates/connectors",
     "crates/sqlguard",
-    # "crates/cli",
+    "crates/cli",
     "services/ask",
     "services/ingest",
     "services/quality",

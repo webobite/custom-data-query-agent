@@ -67,13 +67,16 @@ pub struct SqlAnswer {
     pub tables: Vec<String>,
 }
 
+/// Each column's name and DuckDB type, in file order.
+pub(super) type ColumnTypes = Vec<(String, String)>;
+
 /// Creates the two view schemas. Returns each column's type and the personal
 /// columns the file has. Runs at load time, before settings are locked.
 pub(super) fn create_views(
     conn: &Connection,
     columns: &[String],
     personal_setting: &[String],
-) -> anyhow::Result<(Vec<(String, String)>, Vec<String>)> {
+) -> anyhow::Result<(ColumnTypes, Vec<String>)> {
     let mut stmt = conn.prepare(
         "SELECT column_name, data_type FROM information_schema.columns \
          WHERE table_schema = 'main' AND table_name = ? ORDER BY ordinal_position",

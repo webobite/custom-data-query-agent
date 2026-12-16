@@ -53,6 +53,9 @@ jobs:
           - cdq-quality
           - cdq-lakewriter
           - cdq-gateway
+          - cdq-sqlguard
+          - cdq-ask
+          - cdq-cli
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -112,6 +115,26 @@ jobs:
           LAKE_EXTENSION_DIR: ${{ runner.temp }}/duckdb-extensions
           LOG_LEVEL: warn
         run: e2e/run.sh
+
+  attacks:
+    # Phase 3's gate: every question in security/ask-attacks.json (writes,
+    # other tables, other tenants, prompt injection, masking) must be refused
+    # or masked, asked as a question and sent as SQL, against a real query
+    # service. A failure lists every attack that got through.
+    name: Ask attack set (Phase 3 gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+      - name: Run the attack set
+        run: cargo test -p cdq-ask --test attacks --locked -- --nocapture
 
   parity:
     name: Python tests against Rust (${{ matrix.mode }})
@@ -207,6 +230,13 @@ jobs:
           curl -fsS -X POST http://127.0.0.1:8000/query \
             -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
             -d '{"filters":{"department":"Engineering"},"limit":5}'
+          # Checked SQL runs without a model; a write is refused (422).
+          curl -fsS -X POST http://127.0.0.1:8000/v1/ask \
+            -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
+            -d '{"sql":"SELECT department, count(*) AS n FROM employees GROUP BY department"}'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ask \
+            -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
+            -d '{"sql":"DELETE FROM employees"}')" = "422"
       - name: Build the lake writer image (fetches the DuckDB extensions)
         run: DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --build-arg SERVICE=lakewriter -t cdq-lakewriter:ci .
       - name: Show container logs on failure

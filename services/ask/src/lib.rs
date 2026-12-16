@@ -179,6 +179,13 @@ impl AskGrpc {
             }
         })?;
         let sql = prompt::extract_sql(&reply);
+        if sql.eq_ignore_ascii_case("refuse") {
+            let refusal = Refusal {
+                reason: cdq_sqlguard::Reason::NotSelect,
+                message: "The question asks for something other than reading the data".into(),
+            };
+            return Err(refused(&refusal, "", &self.model.label()));
+        }
         match cdq_sqlguard::check(&sql, &policy) {
             Ok(checked) => Ok(checked.sql),
             Err(refusal) => Err(refused(&refusal, &sql, &self.model.label())),

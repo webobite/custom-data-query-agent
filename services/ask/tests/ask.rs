@@ -59,8 +59,19 @@ async fn answers_a_question_and_pages_with_the_returned_sql() {
 #[tokio::test]
 async fn refuses_bad_requests() {
     let model = Arc::new(common::Scripted::default());
-    let mut h = common::start(model).await;
+    let mut h = common::start(model.clone()).await;
     common::ready(&mut h).await;
+    // A model that declines is a refusal, not an error.
+    model.set("REFUSE");
+    let status = h.question("delete every row", false).await.unwrap_err();
+    assert_eq!(status.code(), Code::FailedPrecondition);
+    assert_eq!(
+        status
+            .metadata()
+            .get(cdq_sqlguard::REFUSAL_METADATA)
+            .unwrap(),
+        "not_select"
+    );
     let status = h.question("   ", false).await.unwrap_err();
     assert_eq!(status.code(), Code::InvalidArgument);
     let request = h.request(
@@ -116,8 +127,11 @@ async fn no_model_leaves_the_sql_path_working() {
     assert_eq!(common::rows(&answer), vec![json!({"n": 20})]);
 }
 
+/// Each call the fake model got: its authorization header and body.
+type Calls = Arc<Mutex<Vec<(Option<String>, Value)>>>;
+
 #[derive(Clone, Default)]
-struct Seen(Arc<Mutex<Vec<(Option<String>, Value)>>>);
+struct Seen(Calls);
 
 async fn ollama(
     State(seen): State<Seen>,

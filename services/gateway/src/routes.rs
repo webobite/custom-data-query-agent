@@ -617,6 +617,17 @@ pub async fn ask(State(state): State<Arc<AppState>>, request: Request) -> ApiRes
 
 /// `GET /v1/audit`: the tenant's latest audit entries, newest first. Admin
 /// scope; needs `DATABASE_URL`.
+/// One audit entry: id, at, actor, action, target, source_ip, detail.
+type AuditRow = (
+    i64,
+    chrono::DateTime<chrono::Utc>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Value,
+);
+
 pub async fn list_audit(
     State(state): State<Arc<AppState>>,
     query: Result<Query<LimitQuery>, axum::extract::rejection::QueryRejection>,
@@ -627,15 +638,7 @@ pub async fn list_audit(
     let pool = state.pool.as_ref().ok_or(ApiError::Unavailable(
         "The audit log needs a database on this server",
     ))?;
-    let rows: Vec<(
-        i64,
-        chrono::DateTime<chrono::Utc>,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Value,
-    )> = sqlx::query_as(
+    let rows: Vec<AuditRow> = sqlx::query_as(
         "SELECT id, at, actor, action, target, source_ip, detail FROM audit_log \
              WHERE tenant_id = $1 ORDER BY at DESC, id DESC LIMIT $2",
     )

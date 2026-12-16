@@ -804,6 +804,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdq-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "cdq-common"
 version = "0.1.0"
 dependencies = [

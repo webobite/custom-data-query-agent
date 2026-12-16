@@ -46,9 +46,7 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         caller(&request)?.require(Scope::Read)?;
         let engine = self.engine()?;
         let query = to_query(request.into_inner())?;
-        let (rows, total) = engine.run(query, self.timeout).await.map_err(|e| match e {
-            other => status(other),
-        })?;
+        let (rows, total) = engine.run(query, self.timeout).await.map_err(status)?;
         let rows_json =
             serde_json::to_vec(&rows).map_err(|_| Status::internal("could not encode rows"))?;
         tracing::info!(total, returned = rows.len(), "query served");
