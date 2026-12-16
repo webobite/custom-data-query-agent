@@ -11,7 +11,7 @@
 //! even when the contract does not list those checks, because a merge with a
 //! null or repeated key cannot be applied safely.
 
-use cdq_common::pipeline::{Check, ColumnType, Contract, WriteMode, is_valid_ident};
+use cdq_common::pipeline::{Check, ColumnMap, ColumnType, Contract, WriteMode, is_valid_ident};
 use cdq_connectors::frames::ROW_COLUMN;
 use polars::prelude::*;
 
@@ -273,6 +273,27 @@ fn failures(
         ));
     }
     out
+}
+
+/// The batch's column names, without the row-number column.
+pub fn column_names(raw: &DataFrame) -> Vec<String> {
+    raw.get_column_names()
+        .iter()
+        .map(|c| c.to_string())
+        .filter(|c| c != ROW_COLUMN)
+        .collect()
+}
+
+/// Renames source columns to table columns (Phase 4). A source column that
+/// is missing, or whose table name is already present, is left alone.
+pub fn apply_column_map(raw: &mut DataFrame, map: &ColumnMap) -> PolarsResult<()> {
+    for (from, to) in map {
+        let names = column_names(raw);
+        if names.iter().any(|c| c == from) && !names.iter().any(|c| c == to) {
+            raw.rename(from, to.as_str().into())?;
+        }
+    }
+    Ok(())
 }
 
 /// Checks `raw` (all text, with the row-number column) against the contract.

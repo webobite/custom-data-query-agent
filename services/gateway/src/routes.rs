@@ -92,7 +92,7 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
     (code, Json(body)).into_response()
 }
 
-async fn authorize(
+pub(crate) async fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     scope: Scope,
@@ -105,7 +105,7 @@ async fn authorize(
     }
 }
 
-fn request_id(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -196,7 +196,7 @@ pub async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> A
     Ok(Json(Value::Object(info)).into_response())
 }
 
-fn catalog(
+pub(crate) fn catalog(
     state: &AppState,
 ) -> Result<
     cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient<
@@ -209,7 +209,7 @@ fn catalog(
     ))
 }
 
-fn client_ip(
+pub(crate) fn client_ip(
     headers: &HeaderMap,
     connect: Option<&ConnectInfo<SocketAddr>>,
     trust: bool,
@@ -271,7 +271,7 @@ pub async fn create_pipeline(State(state): State<Arc<AppState>>, request: Reques
     Ok((StatusCode::CREATED, Json(pipeline_json(&pipeline))).into_response())
 }
 
-fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
+pub(crate) fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
     uuid::Uuid::parse_str(id).map(|_| ()).map_err(|_| {
         ApiError::Validation(vec![FieldError {
             loc: vec!["path".into(), field.into()],
@@ -704,7 +704,7 @@ fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
-fn query_error(msg: &str) -> ApiError {
+pub(crate) fn query_error(msg: &str) -> ApiError {
     ApiError::Validation(vec![FieldError {
         loc: vec!["query".into()],
         msg: msg.into(),

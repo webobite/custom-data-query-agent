@@ -113,6 +113,14 @@ pub mod stages {
     pub const TABLE_ROLLBACK: &str = "table.rollback";
     /// The lake writer's answer to a rollback.
     pub const TABLE_ROLLED_BACK: &str = "table.rolled_back";
+    /// A batch passed but rejected many rows (Phase 4).
+    pub const CHECKS_DEGRADED: &str = "checks.degraded";
+    /// The repair agents propose a fix that passed its trial run.
+    pub const FIX_PROPOSED: &str = "fix.proposed";
+    /// A fix was approved; the catalog applies it as a new pipeline version.
+    pub const FIX_APPROVED: &str = "fix.approved";
+    /// What the catalog did with an approved fix.
+    pub const FIX_APPLIED: &str = "fix.applied";
 }
 
 /// The tenant at the end of an event subject (`<stage>.<tenant>`).

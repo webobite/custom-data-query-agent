@@ -29,6 +29,9 @@ pub struct Settings {
     /// `ASK_GRPC_URL`. Without it, `/v1/ask` answers 503 and `/v1/query`
     /// still works.
     pub ask_url: Option<String>,
+    /// `AGENTS_GRPC_URL` (Phase 4). Without it, the incident routes answer
+    /// 503; trials and config versions still work.
+    pub agents_url: Option<String>,
     /// `ASK_RATE_LIMIT_PER_MINUTE` (default 20) and `ASK_RATE_LIMIT_BURST`
     /// (default 5): questions per key, on top of the general limit, because
     /// each one may call a model.
@@ -70,6 +73,7 @@ impl Settings {
             catalog_url: env_opt("CATALOG_GRPC_URL"),
             quality_url: env_opt("QUALITY_GRPC_URL"),
             ask_url: env_opt("ASK_GRPC_URL"),
+            agents_url: env_opt("AGENTS_GRPC_URL"),
             ask_rate_per_minute: env_parse("ASK_RATE_LIMIT_PER_MINUTE", 20)?,
             ask_rate_burst: env_parse("ASK_RATE_LIMIT_BURST", 5)?,
             grpc_timeout_ms: env_parse("GRPC_TIMEOUT_MS", 15_000)?,

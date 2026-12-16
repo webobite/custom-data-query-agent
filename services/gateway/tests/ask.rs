@@ -93,6 +93,7 @@ async fn harness(with_ask: bool, ask_burst: u32) -> Harness {
         catalog_url: None,
         quality_url: None,
         ask_url,
+        agents_url: None,
         ask_rate_per_minute: 60,
         ask_rate_burst: ask_burst,
         grpc_timeout_ms: 5_000,

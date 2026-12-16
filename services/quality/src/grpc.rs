@@ -101,6 +101,59 @@ impl pb::quality_service_server::QualityService for QualityGrpc {
             total_for_run,
         }))
     }
+
+    async fn get_batch_result(
+        &self,
+        request: Request<pb::GetBatchResultRequest>,
+    ) -> Result<Response<pb::BatchResult>, Status> {
+        let who = caller(&request)?;
+        who.require(Scope::Read)?;
+        let run_id = Uuid::parse_str(request.get_ref().run_id.trim())
+            .map_err(|_| Status::invalid_argument("run_id is not a valid id"))?;
+        let row = sqlx::query(
+            "SELECT table_name, rows_read, rows_passed, rows_rejected, passed, reason, \
+             columns_seen, checked_at FROM batch_results WHERE run_id = $1 AND tenant_id = $2",
+        )
+        .bind(run_id)
+        .bind(&who.tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(db_error)?
+        .ok_or_else(|| Status::not_found("no checks were recorded for that run"))?;
+        let checks = sqlx::query(
+            "SELECT check_name, failed_rows FROM check_results WHERE run_id = $1 \
+             ORDER BY check_name",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_error)?
+        .iter()
+        .map(|r| {
+            Ok(pb::CheckCount {
+                check: r.try_get("check_name")?,
+                failed_rows: r.try_get("failed_rows")?,
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()
+        .map_err(db_error)?;
+        let at: DateTime<Utc> = row.try_get("checked_at").map_err(db_error)?;
+        Ok(Response::new(pb::BatchResult {
+            run_id: run_id.to_string(),
+            table: row.try_get("table_name").map_err(db_error)?,
+            rows_read: row.try_get("rows_read").map_err(db_error)?,
+            rows_passed: row.try_get("rows_passed").map_err(db_error)?,
+            rows_rejected: row.try_get("rows_rejected").map_err(db_error)?,
+            passed: row.try_get("passed").map_err(db_error)?,
+            reason: row.try_get("reason").map_err(db_error)?,
+            checks,
+            columns_seen: row.try_get("columns_seen").map_err(db_error)?,
+            checked_at: Some(prost_types::Timestamp {
+                seconds: at.timestamp(),
+                nanos: i32::try_from(at.timestamp_subsec_nanos()).unwrap_or(0),
+            }),
+        }))
+    }
 }
 
 fn db_error(err: sqlx::Error) -> Status {
