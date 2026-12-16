@@ -41,8 +41,16 @@ pub enum ApiError {
     Conflict(&'static str),
     PayloadTooLarge,
     BadRequest(&'static str),
-    TooManyRequests { retry_after_secs: u64 },
+    TooManyRequests {
+        retry_after_secs: u64,
+    },
     Unavailable(&'static str),
+    /// The SQL guard refused a question's SQL. The reason is a stable code;
+    /// the SQL itself is audited, never returned.
+    Refused {
+        reason: String,
+        message: String,
+    },
     Timeout,
     Internal,
 }
@@ -83,6 +91,10 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(what) => {
                 (StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": what }))
             }
+            ApiError::Refused { reason, message } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "detail": format!("The question could not be answered safely: {message}"), "reason": reason }),
+            ),
             ApiError::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "detail": "The request took too long" }),

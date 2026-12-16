@@ -1,6 +1,6 @@
 //! `cdq-allinone`: every service in one process.
 //!
-//! The query service, and the catalog and quality services when
+//! The query and ask services, and the catalog and quality services when
 //! `DATABASE_URL` is set, listen on loopback ports that only this process
 //! knows, with a random internal
 //! signing key that never leaves it. The gateway serves HTTP on `PORT` and
@@ -45,6 +45,27 @@ async fn main() -> anyhow::Result<()> {
 
     let mut gateway_settings = cdq_gateway::Settings::from_env()?;
     gateway_settings.query_url = format!("http://{query_addr}");
+
+    // Ask service, always: without a model (ASK_MODEL_PROVIDER=none, or a
+    // model that cannot be reached) questions answer 503 and everything
+    // else, the SQL path of /v1/ask included, keeps working.
+    let mut ask_settings = cdq_ask::Settings::from_env()?;
+    ask_settings.query_url = format!("http://{query_addr}");
+    let ask_listener = TcpListener::bind("127.0.0.1:0").await?;
+    gateway_settings.ask_url = Some(format!("http://{}", ask_listener.local_addr()?));
+    // A bad model setting turns questions off rather than stopping the server.
+    let model = ask_settings.build_model().unwrap_or_else(|err| {
+        tracing::error!(error = %format!("{err:#}"), "ask model settings are invalid; questions are off");
+        std::sync::Arc::new(cdq_ask::NoModel)
+    });
+    tracing::info!(model = %model.label(), "ask service starting");
+    tasks.spawn(cdq_ask::serve_with_model(
+        ask_settings,
+        model,
+        key.clone(),
+        ask_listener,
+        stopped(&stop_rx),
+    ));
 
     // Catalog, only with a database.
     if gateway_settings.database_url.is_some() {

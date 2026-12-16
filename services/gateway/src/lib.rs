@@ -21,6 +21,7 @@ use axum::Router;
 use axum::routing::{get, post};
 use cdq_common::AuthContext;
 use cdq_common::internal_auth::InternalKey;
+use cdq_contracts::ask::v1::ask_service_client::AskServiceClient;
 use cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient;
 use cdq_contracts::quality::v1::quality_service_client::QualityServiceClient;
 use cdq_contracts::query::v1::query_service_client::QueryServiceClient;
@@ -47,10 +48,13 @@ pub struct AppState {
     pub settings: Settings,
     auth: Authenticator,
     limiter: Limiter,
+    /// A second, tighter limit for questions, per key.
+    ask_limiter: Limiter,
     key: InternalKey,
     query: QueryServiceClient<Channel>,
     catalog: Option<CatalogServiceClient<Channel>>,
     quality: Option<QualityServiceClient<Channel>>,
+    ask: Option<AskServiceClient<Channel>>,
     pool: Option<PgPool>,
 }
 
@@ -89,17 +93,32 @@ impl AppState {
         target: Option<&str>,
         ip: Option<String>,
     ) {
+        self.audit_detail(ctx, action, target, ip, serde_json::json!({}))
+            .await;
+    }
+
+    /// Records an action with details, such as a question and the SQL that
+    /// answered it. Best effort, as [`Self::audit`].
+    async fn audit_detail(
+        &self,
+        ctx: &AuthContext,
+        action: &str,
+        target: Option<&str>,
+        ip: Option<String>,
+        detail: serde_json::Value,
+    ) {
         tracing::info!(tenant = %ctx.tenant_id, actor = %ctx.subject, action, target, "audit");
         if let Some(pool) = &self.pool {
             let result = sqlx::query(
-                "INSERT INTO audit_log (tenant_id, actor, action, target, source_ip) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO audit_log (tenant_id, actor, action, target, source_ip, detail) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&ctx.tenant_id)
             .bind(&ctx.subject)
             .bind(action)
             .bind(target)
             .bind(ip)
+            .bind(detail)
             .execute(pool)
             .await;
             if let Err(err) = result {
@@ -143,6 +162,12 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         .map(|url| channel(url, settings.grpc_timeout_ms).map(QualityServiceClient::new))
         .transpose()?;
 
+    let ask = settings
+        .ask_url
+        .as_deref()
+        .map(|url| channel(url, settings.grpc_timeout_ms).map(AskServiceClient::new))
+        .transpose()?;
+
     let auth = Authenticator::new(&settings, pool.clone());
     if !auth.keys_required() {
         tracing::warn!(
@@ -157,14 +182,21 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         settings.rate_burst,
         settings.trust_proxy_headers,
     );
+    let ask_limiter = Limiter::new(
+        settings.ask_rate_per_minute,
+        settings.ask_rate_burst,
+        settings.trust_proxy_headers,
+    );
     Ok(Arc::new(AppState {
         settings,
         auth,
         limiter,
+        ask_limiter,
         key,
         query,
         catalog,
         quality,
+        ask,
         pool,
     }))
 }
@@ -179,6 +211,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/schema", get(routes::schema))
         .route("/v1/query", post(routes::query))
         .route("/v1/schema", get(routes::schema))
+        .route("/v1/ask", post(routes::ask))
+        .route("/v1/audit", get(routes::list_audit))
         .route("/v1/sources", post(routes::create_source))
         .route(
             "/v1/pipelines",
@@ -278,6 +312,7 @@ pub async fn serve(
         loop {
             tick.tick().await;
             sweeper.limiter.sweep();
+            sweeper.ask_limiter.sweep();
         }
     });
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();

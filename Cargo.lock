@@ -738,6 +738,7 @@ name = "cdq-allinone"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cdq-ask",
  "cdq-catalog",
  "cdq-common",
  "cdq-gateway",
@@ -873,8 +874,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "async-trait",
  "axum",
  "bytes",
+ "cdq-ask",
  "cdq-common",
  "cdq-contracts",
  "cdq-query",
@@ -885,6 +888,7 @@ dependencies = [
  "http",
  "http-body-util",
  "metrics",
+ "prost",
  "prost-types",
  "rand 0.9.5",
  "serde",

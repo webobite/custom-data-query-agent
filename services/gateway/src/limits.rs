@@ -112,6 +112,19 @@ impl Limiter {
             .map(|c| c.0.ip())
     }
 
+    /// Counts one request against a named bucket.
+    pub fn check(&self, bucket: &str) -> Result<(), ApiError> {
+        let digest = Sha256::digest(bucket.as_bytes());
+        self.inner
+            .check_key(&format!("n:{}", hex::encode(&digest[..12])))
+            .map_err(|not_until| ApiError::TooManyRequests {
+                retry_after_secs: not_until
+                    .wait_time_from(DefaultClock::default().now())
+                    .as_secs()
+                    + 1,
+            })
+    }
+
     /// Forgets idle buckets. Called on a timer.
     pub fn sweep(&self) {
         self.inner.retain_recent();
