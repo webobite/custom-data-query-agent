@@ -4,6 +4,11 @@ members = [
     "crates/contracts",
     "crates/common",
     "crates/outbox",
+    "crates/storage",
+    "crates/connectors",
+    "services/ingest",
+    "services/quality",
+    "services/lakewriter",
     "services/query",
     "services/catalog",
     "services/gateway",
@@ -13,7 +18,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "MIT"
 repository = "https://github.com/webobite/custom-data-query-agent"
 publish = false
@@ -23,9 +28,14 @@ publish = false
 cdq-contracts = { path = "crates/contracts" }
 cdq-common = { path = "crates/common" }
 cdq-outbox = { path = "crates/outbox" }
+cdq-storage = { path = "crates/storage" }
+cdq-connectors = { path = "crates/connectors" }
 cdq-query = { path = "services/query" }
 cdq-catalog = { path = "services/catalog" }
 cdq-gateway = { path = "services/gateway" }
+cdq-ingest = { path = "services/ingest" }
+cdq-quality = { path = "services/quality" }
+cdq-lakewriter = { path = "services/lakewriter" }
 
 # Async runtime and gRPC
 tokio = { version = "1.54", features = ["macros", "rt-multi-thread", "signal", "net", "time", "sync"] }
@@ -47,9 +57,16 @@ http = "1"
 http-body-util = "0.1"
 
 # Data and messaging
-duckdb = { version = "=1.20001.0", features = ["bundled"] }
+duckdb = { version = "=1.20001.0", features = ["bundled", "parquet"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 async-nats = "0.53.0"
+# Polars' Rust API changes between releases without deprecation, so it is
+# pinned to one exact version; Dependabot proposes upgrades one at a time.
+# Polars (through sysinfo 0.39) needs Rust 1.95, the workspace minimum.
+polars = { version = "=0.55.2", default-features = false, features = ["lazy", "csv", "parquet", "dtype-date", "dtype-datetime", "is_in", "is_unique", "concat_str", "strings", "temporal", "cum_agg"] }
+# One API for local files, Amazon S3 (and S3-compatible stores) and Google
+# Cloud Storage.
+object_store = { version = "=0.14.2", default-features = false, features = ["aws", "gcp", "fs"] }
 
 # Security
 argon2 = "0.6.0"
@@ -64,7 +81,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 serde_path_to_error = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
-uuid = { version = "1.29", features = ["v4", "v7", "serde"] }
+uuid = { version = "1.29", features = ["v4", "v5", "v7", "serde"] }
 thiserror = "2.0.21"
 anyhow = "1.0.105"
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -72,6 +89,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 bytes = "1"
 hex = "0.4"
+async-trait = "0.1.89"
+croner = "5.0.2"
+tempfile = "3"
+url = "2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -13,6 +13,8 @@
 //! own schema. The DDL is in [`OUTBOX_DDL_DOC`] and in each service's first
 //! migration.
 
+pub mod consumer;
+pub mod events;
 pub mod nats;
 mod relay;
 
@@ -81,6 +83,32 @@ pub async fn try_mark_processed(
     .await?
     .rows_affected();
     Ok(inserted == 1)
+}
+
+/// Returns `true` when `consumer` already handled `event_id`. A quick check
+/// before doing expensive work; the authoritative check is
+/// [`try_mark_processed`] inside the transaction that commits the work.
+pub async fn already_processed(
+    pool: &sqlx::PgPool,
+    consumer: &str,
+    event_id: Uuid,
+) -> sqlx::Result<bool> {
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM processed_events WHERE consumer = $1 AND event_id = $2")
+            .bind(consumer)
+            .bind(event_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(found.is_some())
+}
+
+/// Subject stages used between services.
+pub mod stages {
+    pub const RUN_REQUESTED: &str = "run.requested";
+    pub const RUN_FAILED: &str = "run.failed";
+    pub const BATCH_STAGED: &str = "batch.staged";
+    pub const BATCH_PASSED: &str = "batch.passed";
+    pub const BATCH_COMMITTED: &str = "batch.committed";
 }
 
 /// Builds a subject such as `run.requested.<tenant>`.

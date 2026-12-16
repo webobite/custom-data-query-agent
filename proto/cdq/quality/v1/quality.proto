@@ -1,0 +1,39 @@
+syntax = "proto3";
+
+// The quality service: rows a pipeline rejected, with the reason.
+// Only the gateway calls it, with a signed internal token that names the
+// tenant. The tenant never comes from a request field.
+package cdq.quality.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service QualityService {
+  rpc ListRejects(ListRejectsRequest) returns (ListRejectsResponse);
+}
+
+message ListRejectsRequest {
+  string table = 1;
+  // Only this run's rejects when set.
+  optional string run_id = 2;
+  // Most rows to return, 1 to 1000. Default 100.
+  uint32 limit = 3;
+}
+
+message Reject {
+  string run_id = 1;
+  string table = 2;
+  // Row number in the source file, counting data rows from 1.
+  int64 source_row = 3;
+  // Names of the failed checks, for example ["not_null(id)","range(hours)"].
+  repeated string failed_checks = 4;
+  // The row as it was read, as a JSON object of text values.
+  string row_json = 5;
+  google.protobuf.Timestamp rejected_at = 6;
+}
+
+message ListRejectsResponse {
+  repeated Reject rejects = 1;
+  // Rejects the run had in total, including rows not kept (each batch keeps
+  // its first 1000 rejected rows).
+  int64 total_for_run = 2;
+}

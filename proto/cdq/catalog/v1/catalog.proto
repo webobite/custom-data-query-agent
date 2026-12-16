@@ -14,6 +14,10 @@ service CatalogService {
   // the outbox, in the same transaction.
   rpc RequestRun(RequestRunRequest) returns (Run);
   rpc GetRun(GetRunRequest) returns (Run);
+  // Requests a run for every pipeline whose schedule is due. Called by the
+  // gateway when GitHub Actions cron (or any other timer) pings it. Safe to
+  // call often or twice: each scheduled time starts at most one run.
+  rpc StartDueRuns(StartDueRunsRequest) returns (StartDueRunsResponse);
 }
 
 enum SourceKind {
@@ -62,8 +66,19 @@ message CreatePipelineRequest {
   WriteMode write_mode = 4;
   repeated string primary_key = 5;
   optional string cursor_column = 6;
-  // Optional cron expression; the scheduler arrives in Phase 2.
+  // Optional cron expression in UTC, five or six fields, for example
+  // "0 2 * * *". Due runs start when StartDueRuns is called.
   optional string schedule = 7;
+  // Column name to type as a JSON object, for example
+  // {"id":"bigint","name":"string"}. Types: string, bigint, double, boolean,
+  // date, timestamp.
+  string columns_json = 8;
+  // Checks as a JSON array, for example
+  // [{"check":"not_null","column":"id"},{"check":"range","column":"hours","min":0}].
+  string checks_json = 9;
+  // Largest share of rows (0 to 1) that may be rejected before the whole
+  // batch fails. Default 0: any rejected row fails the run.
+  optional double max_reject_fraction = 10;
 }
 
 message Pipeline {
@@ -77,6 +92,9 @@ message Pipeline {
   optional string schedule = 8;
   int32 version = 9;
   google.protobuf.Timestamp created_at = 10;
+  string columns_json = 11;
+  string checks_json = 12;
+  double max_reject_fraction = 13;
 }
 
 message RequestRunRequest {
@@ -100,4 +118,15 @@ message Run {
   int64 rows_loaded = 8;
   int64 rows_rejected = 9;
   optional string error = 10;
+  // The DuckLake snapshot the run committed, once it has.
+  optional int64 snapshot_id = 11;
+}
+
+message StartDueRunsRequest {
+  // Set by the gateway from the key.
+  string requested_by = 1;
+}
+
+message StartDueRunsResponse {
+  repeated Run started = 1;
 }

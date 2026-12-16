@@ -1,4 +1,18 @@
 # cargo audit settings. Keep in step with [advisories] ignore in deny.toml,
-# which explains each entry.
+# which explains the first four entries.
+#
+# The last three are "unmaintained" notices with no vulnerability and no
+# replacement release, all pulled in by Polars 0.55 (bincode and chrono-tz
+# through polars-utils and polars-arrow, humantime through object_store).
+# cargo deny only reports unmaintained crates that the workspace depends on
+# directly, so it needs no entry for them. Review when Polars is upgraded.
 [advisories]
-ignore = ["RUSTSEC-2026-0543", "RUSTSEC-2026-0620"]
+ignore = [
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0620",
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    "RUSTSEC-2025-0141", # bincode, through polars-utils
+    "RUSTSEC-2026-0555", # chrono-tz, through polars-arrow
+    "RUSTSEC-2026-0542", # humantime, through object_store
+]

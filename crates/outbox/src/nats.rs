@@ -16,9 +16,12 @@ use std::time::Duration;
 use async_nats::jetstream::{self, stream};
 use cdq_common::config::env_opt;
 
-/// The stream that holds run events (`run.requested.<tenant>` and later
-/// `run.failed.<tenant>`, ...).
+/// The stream that holds run events (`run.requested.<tenant>` and
+/// `run.failed.<tenant>`).
 pub const RUNS_STREAM: &str = "CDQ_RUNS";
+/// The stream that holds batch events (`batch.staged.<tenant>`,
+/// `batch.passed.<tenant>`, `batch.committed.<tenant>`).
+pub const BATCHES_STREAM: &str = "CDQ_BATCHES";
 /// How long JetStream remembers a message id to drop a repeat.
 pub const DUPLICATE_WINDOW: Duration = Duration::from_secs(120);
 
@@ -68,5 +71,29 @@ pub async fn ensure_streams(js: &jetstream::Context) -> anyhow::Result<()> {
         ..Default::default()
     })
     .await?;
+    js.get_or_create_stream(stream::Config {
+        name: BATCHES_STREAM.to_string(),
+        subjects: vec!["batch.>".to_string()],
+        duplicate_window: DUPLICATE_WINDOW,
+        max_age: Duration::from_secs(7 * 24 * 3600),
+        storage: stream::StorageType::File,
+        ..Default::default()
+    })
+    .await?;
     Ok(())
+}
+
+/// Connects to NATS, creates the streams and starts an outbox relay for
+/// `pool`. Returns the JetStream context and the relay task.
+pub async fn start(
+    settings: &NatsSettings,
+    pool: sqlx::PgPool,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> anyhow::Result<(jetstream::Context, tokio::task::JoinHandle<()>)> {
+    let client = connect(settings).await?;
+    let js = jetstream::new(client);
+    ensure_streams(&js).await?;
+    let relay = crate::Relay::new(pool, js.clone(), crate::RelaySettings::default());
+    let task = tokio::spawn(relay.run(stop));
+    Ok((js, task))
 }

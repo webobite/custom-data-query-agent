@@ -1,0 +1,7 @@
+# The duckdb crate builds DuckDB from source but does not tell it which
+# release it is, so DuckDB calls itself a development build and refuses the
+# released extensions the lake writer needs (ducklake, postgres, httpfs).
+# Naming the release here fixes that. Keep it equal to the DuckDB version of
+# the duckdb crate in Cargo.toml (crate 1.20001.x is DuckDB v2.0.1).
+[env]
+CXXFLAGS = "-DDUCKDB_VERSION=\"v2.0.1\""

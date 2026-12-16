@@ -25,4 +25,81 @@ message RunRequested {
   string pipeline_id = 3;
   int32 pipeline_version = 4;
   string requested_by = 5;
+  // Added in Phase 1. Missing on events from older catalogs, which the
+  // ingest service fails with a clear reason.
+  PipelineSpec spec = 6;
+}
+
+// Everything the pipeline services need to process a run, copied from the
+// catalog when the run is requested, so ingest, quality and the lake writer
+// never call back to the catalog and a run keeps the settings it started with.
+message PipelineSpec {
+  string pipeline_name = 1;
+  // file or s3 in Phase 1; postgres and rest arrive in Phase 2.
+  string source_kind = 2;
+  // Non-secret source settings as a JSON object.
+  string source_settings_json = 3;
+  string target_table = 4;
+  // append, merge or replace.
+  string write_mode = 5;
+  repeated string primary_key = 6;
+  // Column name to type, as a JSON object, for example {"id":"bigint"}.
+  string columns_json = 7;
+  // The checks as a JSON array, for example [{"check":"not_null","column":"id"}].
+  string checks_json = 8;
+  // Largest share of rows that may be rejected before the whole batch fails.
+  double max_reject_fraction = 9;
+}
+
+// Ingest read the source and staged the rows in object storage.
+// Subject: batch.staged.<tenant>.
+message BatchStaged {
+  Envelope envelope = 1;
+  string run_id = 2;
+  string pipeline_id = 3;
+  PipelineSpec spec = 4;
+  // Storage key of the staged Parquet file, all columns as text.
+  string batch_path = 5;
+  int64 rows_read = 6;
+  // SHA-256 of the source bytes.
+  string source_fingerprint = 7;
+}
+
+// Quality checked the batch and wrote the rows that passed.
+// Subject: batch.passed.<tenant>.
+message BatchPassed {
+  Envelope envelope = 1;
+  string run_id = 2;
+  string pipeline_id = 3;
+  PipelineSpec spec = 4;
+  // Storage key of the typed Parquet file with only the passing rows.
+  string batch_path = 5;
+  int64 rows_read = 6;
+  int64 rows_passed = 7;
+  int64 rows_rejected = 8;
+}
+
+// The lake writer committed the batch as one DuckLake snapshot.
+// Subject: batch.committed.<tenant>.
+message BatchCommitted {
+  Envelope envelope = 1;
+  string run_id = 2;
+  string pipeline_id = 3;
+  string target_table = 4;
+  int64 rows_loaded = 5;
+  int64 snapshot_id = 6;
+}
+
+// A stage failed the run for good. Existing tables are not touched.
+// Subject: run.failed.<tenant>.
+message RunFailed {
+  Envelope envelope = 1;
+  string run_id = 2;
+  string pipeline_id = 3;
+  // ingest, quality or lakewriter.
+  string stage = 4;
+  // Short reason for the run record. Never holds source data or secrets.
+  string reason = 5;
+  int64 rows_read = 6;
+  int64 rows_rejected = 7;
 }

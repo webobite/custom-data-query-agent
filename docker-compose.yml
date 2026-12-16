@@ -1,7 +1,8 @@
 # Local stack for the Rust services.
 #
 #   cp .env.example .env            # then set INTERNAL_TOKEN_SECRET
-#   docker compose up --build       # Postgres, NATS, query, catalog, gateway
+#   docker compose up --build       # Postgres, NATS and every service
+#   CDQ_API_KEY=$API_KEY pipelines/sample/create.sh   # load the sample CSV
 #   docker compose --profile allinone up --build allinone   # one container instead
 #
 # The gateway listens on http://localhost:8000. Nothing here is for production:
@@ -17,6 +18,17 @@ x-rust: &rust
     LOG_LEVEL: ${LOG_LEVEL:-info}
     TENANCY_MODE: ${TENANCY_MODE:-single}
     DEFAULT_TENANT: ${DEFAULT_TENANT:-default}
+
+# Settings shared by the pipeline services (ingest, quality, lake writer).
+x-pipeline-env: &pipeline-env
+  DATABASE_URL: postgres://cdq:cdq-local-only@postgres:5432/cdq
+  NATS_URL: nats://nats:4222
+  # Staged batches and lake Parquet files. A shared volume locally; a bucket
+  # (s3://... or gs://...) in production.
+  STORAGE_URL: ${STORAGE_URL:-/data}
+  # The DuckLake catalog (which files make up each table version) lives in
+  # Postgres, in its own schema.
+  LAKE_CATALOG: ${LAKE_CATALOG:-postgres}
 
 services:
   postgres:
@@ -68,14 +80,49 @@ services:
       <<: *rust-env
       PORT: "8000"
       API_KEY: ${API_KEY:-}
+      # The sample script needs admin and run on the shared key.
+      LEGACY_KEY_SCOPES: ${LEGACY_KEY_SCOPES:-read}
       DATABASE_URL: postgres://cdq:cdq-local-only@postgres:5432/cdq
       QUERY_GRPC_URL: http://query:50051
       CATALOG_GRPC_URL: http://catalog:50052
+      QUALITY_GRPC_URL: http://quality:50053
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }
       query: { condition: service_started }
       catalog: { condition: service_started }
+      quality: { condition: service_started }
+
+  ingest:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: ingest } }
+    environment:
+      <<: [*rust-env, *pipeline-env]
+    volumes: [lakedata:/data]
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_healthy }
+
+  quality:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: quality } }
+    environment:
+      <<: [*rust-env, *pipeline-env]
+      QUALITY_GRPC_ADDR: 0.0.0.0:50053
+    volumes: [lakedata:/data]
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_healthy }
+
+  lakewriter:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: lakewriter } }
+    environment:
+      <<: [*rust-env, *pipeline-env]
+    volumes: [lakedata:/data]
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_healthy }
 
   allinone:
     profiles: [allinone]
@@ -90,3 +137,4 @@ services:
 volumes:
   pgdata:
   natsdata:
+  lakedata:

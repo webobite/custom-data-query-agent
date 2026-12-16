@@ -1,19 +1,22 @@
 //! The catalog service: sources, pipelines and run records.
 //!
-//! Phase 0 stores the catalog and announces each requested run on NATS
-//! (`run.requested.<tenant>`) through the outbox. The services that hear that
-//! event (ingest, quality, lake writer) arrive in Phase 1, and the scheduler
-//! and run history routes in Phase 2.
+//! It stores the catalog, announces each requested run on NATS
+//! (`run.requested.<tenant>`, carrying the pipeline's spec) through the
+//! outbox, starts runs whose schedule is due when asked (`StartDueRuns`), and
+//! follows the pipeline's events to keep each run's status current.
 
 mod grpc;
+mod progress;
 
 use std::future::Future;
 
 use cdq_common::config::{env_opt, env_or, env_parse};
 use cdq_common::internal_auth::InternalKey;
 use cdq_contracts::catalog::v1::catalog_service_server::CatalogServiceServer;
+use std::sync::Arc;
+
+use cdq_outbox::consumer::{ConsumerSettings, run_consumer};
 use cdq_outbox::nats::NatsSettings;
-use cdq_outbox::{Relay, RelaySettings};
 use sqlx::migrate::Migrator;
 use tokio::sync::watch;
 
@@ -68,20 +71,35 @@ pub async fn serve(
     tracing::info!("catalog database ready");
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let relay_task = match &settings.nats {
+    let mut tasks = Vec::new();
+    match &settings.nats {
         Some(nats) => {
-            let client = cdq_outbox::nats::connect(nats).await?;
-            let js = async_nats::jetstream::new(client);
-            cdq_outbox::nats::ensure_streams(&js).await?;
-            tracing::info!("connected to NATS; outbox relay started");
-            let relay = Relay::new(pool.clone(), js, RelaySettings::default());
-            Some(tokio::spawn(relay.run(stop_rx)))
+            let (js, relay) = cdq_outbox::nats::start(nats, pool.clone(), stop_rx.clone()).await?;
+            tasks.push(relay);
+            let handler = Arc::new(progress::ProgressHandler::new(pool.clone()));
+            let batches = ConsumerSettings::from_env(
+                cdq_outbox::nats::BATCHES_STREAM,
+                progress::CONSUMER,
+                "batch.>",
+            )?;
+            let failures = ConsumerSettings::from_env(
+                cdq_outbox::nats::RUNS_STREAM,
+                "catalog-failures",
+                "run.failed.>",
+            )?;
+            tasks.push(tokio::spawn(run_consumer(
+                js.clone(),
+                batches,
+                handler.clone(),
+                stop_rx.clone(),
+            )));
+            tasks.push(tokio::spawn(run_consumer(js, failures, handler, stop_rx)));
+            tracing::info!("connected to NATS; outbox relay and run progress started");
         }
         None => {
             tracing::warn!("NATS_URL is not set: run events stay in the outbox until it is");
-            None
         }
-    };
+    }
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let result = tonic::transport::Server::builder()
@@ -92,7 +110,7 @@ pub async fn serve(
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
     let _ = stop_tx.send(true);
-    if let Some(task) = relay_task {
+    for task in tasks {
         let _ = task.await;
     }
     result?;

@@ -9,6 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cdq/query/v1/query.proto",
         "cdq/catalog/v1/catalog.proto",
         "cdq/events/v1/events.proto",
+        "cdq/quality/v1/quality.proto",
     ];
     for file in &files {
         println!("cargo:rerun-if-changed={}", root.join(file).display());

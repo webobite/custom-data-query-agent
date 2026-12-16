@@ -1,0 +1,24 @@
+[package]
+name = "cdq-storage"
+description = "Object storage for staged batches and lake files: a local folder, Amazon S3 or Google Cloud Storage, chosen by URL."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+cdq-common.workspace = true
+futures.workspace = true
+object_store.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

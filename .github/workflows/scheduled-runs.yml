@@ -1,0 +1,41 @@
+name: Scheduled pipeline runs
+
+# Starts every pipeline whose cron schedule is due. The gateway decides what is
+# due, and each due time starts at most one run, so a late or repeated call
+# never starts a run twice.
+#
+# Setup (in the repository settings, under Secrets and variables > Actions):
+#   variable CDQ_GATEWAY_URL   the gateway's public address, e.g. https://cdq-gateway.onrender.com
+#   secret   CDQ_RUN_API_KEY   an API key with the "run" scope
+# Until both are set this workflow does nothing and passes.
+
+on:
+  schedule:
+    # Every 15 minutes. GitHub may start scheduled jobs a few minutes late.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: scheduled-runs
+  cancel-in-progress: false
+
+jobs:
+  start-due-runs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ask the gateway to start due runs
+        env:
+          GATEWAY_URL: ${{ vars.CDQ_GATEWAY_URL }}
+          API_KEY: ${{ secrets.CDQ_RUN_API_KEY }}
+        run: |
+          if [ -z "$GATEWAY_URL" ] || [ -z "$API_KEY" ]; then
+            echo "CDQ_GATEWAY_URL or CDQ_RUN_API_KEY is not set, so there is nothing to do."
+            exit 0
+          fi
+          response="$(curl -sS --fail-with-body --retry 3 --retry-all-errors --max-time 60 \
+            -X POST "${GATEWAY_URL%/}/v1/schedules/run-due" \
+            -H "X-API-Key: ${API_KEY}")"
+          echo "$response" | jq '{started: (.started | length), runs: [.started[] | {id, pipeline_id, status}]}'

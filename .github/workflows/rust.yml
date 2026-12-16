@@ -41,7 +41,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [cdq-common, cdq-contracts, cdq-outbox, cdq-query, cdq-catalog, cdq-gateway]
+        package:
+          - cdq-common
+          - cdq-contracts
+          - cdq-outbox
+          - cdq-storage
+          - cdq-connectors
+          - cdq-query
+          - cdq-catalog
+          - cdq-ingest
+          - cdq-quality
+          - cdq-lakewriter
+          - cdq-gateway
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -61,7 +72,46 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://cdq:ci@127.0.0.1:5432/cdq
           TEST_NATS_URL: nats://127.0.0.1:4222
-        run: cargo test -p ${{ matrix.package }} --locked
+          CDQ_LAKE_TESTS: "1"
+          LAKE_EXTENSION_DIR: ${{ runner.temp }}/duckdb-extensions
+        run: |
+          if [ "${{ matrix.package }}" = cdq-lakewriter ]; then
+            cargo run -q --locked -p cdq-lakewriter -- install-extensions
+          fi
+          cargo test -p ${{ matrix.package }} --locked
+
+  e2e:
+    name: Pipeline end to end (Phase 1 rules)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+      - name: Start Postgres and a fresh NATS
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_USER=cdq -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=cdq postgres:16-alpine
+          docker run -d --name nats -p 4222:4222 -p 8222:8222 nats:2.11-alpine -js -m 8222
+          for i in $(seq 1 30); do docker exec pg pg_isready -U cdq -d cdq && break; sleep 1; done
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8222/healthz && break; sleep 1; done
+      - name: Build the services
+        run: cargo build --bins --locked
+      - name: Fetch the lake extensions
+        env:
+          LAKE_EXTENSION_DIR: ${{ runner.temp }}/duckdb-extensions
+        run: target/debug/cdq-lakewriter install-extensions
+      - name: Run the end-to-end checks
+        env:
+          DATABASE_URL: postgres://cdq:ci@127.0.0.1:5432/cdq
+          NATS_URL: nats://127.0.0.1:4222
+          LAKE_EXTENSION_DIR: ${{ runner.temp }}/duckdb-extensions
+          LOG_LEVEL: warn
+        run: e2e/run.sh
 
   parity:
     name: Python tests against Rust (${{ matrix.mode }})
@@ -155,6 +205,15 @@ jobs:
           curl -fsS -X POST http://127.0.0.1:8000/query \
             -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
             -d '{"filters":{"department":"Engineering"},"limit":5}'
+      - name: Check the image ships the DuckDB lake extensions
+        run: |
+          docker create --name ext cdq-allinone:ci >/dev/null
+          docker cp ext:/app/duckdb-extensions ./duckdb-extensions
+          docker rm ext >/dev/null
+          for e in ducklake postgres_scanner httpfs; do
+            test -s "duckdb-extensions/v2.0.1/linux_amd64/$e.duckdb_extension"
+          done
+          ls -l duckdb-extensions/v2.0.1/linux_amd64
       - name: Show container logs on failure
         if: failure()
         run: docker logs cdq || true

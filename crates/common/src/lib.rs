@@ -2,7 +2,9 @@
 
 pub mod config;
 pub mod db;
+pub mod faults;
 pub mod internal_auth;
+pub mod pipeline;
 pub mod shutdown;
 pub mod telemetry;
 pub mod tenancy;
