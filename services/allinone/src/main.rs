@@ -7,6 +7,8 @@
 //! talks to them exactly as it does when they run apart, so the same code is
 //! tested both ways. With `NATS_URL` set too, the ingest and lake writer
 //! services run here as well, so the whole pipeline fits in one container.
+//! With `AGENTS_API_KEY` set too (a key made with `--scopes read,repair`),
+//! the repair agents run here and call this gateway with that key.
 //!
 //! This keeps a free host (one small machine) practical: one container, the
 //! same environment variables as the Python server, nothing else to run.
@@ -98,6 +100,26 @@ async fn main() -> anyhow::Result<()> {
             ));
         } else {
             tracing::info!("NATS_URL is not set: pipeline runs wait until it is");
+        }
+        // Repair agents (Phase 4), only with a key made for them. They call
+        // this process's own gateway with it.
+        if cdq_common::config::env_opt("AGENTS_API_KEY").is_some() {
+            let mut agents_settings = cdq_agents::Settings::from_env()?;
+            let port = gateway_settings
+                .bind
+                .rsplit(':')
+                .next()
+                .unwrap_or("8000")
+                .to_string();
+            agents_settings.gateway_url = format!("http://127.0.0.1:{port}");
+            let agents_listener = TcpListener::bind("127.0.0.1:0").await?;
+            gateway_settings.agents_url = Some(format!("http://{}", agents_listener.local_addr()?));
+            tasks.spawn(cdq_agents::serve(
+                agents_settings,
+                key.clone(),
+                agents_listener,
+                stopped(&stop_rx),
+            ));
         }
     } else {
         tracing::info!("DATABASE_URL is not set: pipelines and per-user keys are off");

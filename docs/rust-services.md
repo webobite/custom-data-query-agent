@@ -24,6 +24,13 @@ personal columns masked for keys without the admin scope. Every question is
 written to the audit log (`GET /v1/audit`). The Rust CLI `cdq` replaces the
 TypeScript one, and a written set of attack questions is checked in CI.
 
+Phase 4 adds repair agents. When a run fails, they work out why, propose a
+config fix (a column map for a renamed column, a wider type, a looser reject
+share), try it on a copy of the table, and wait for an admin to approve it.
+Nothing changes the live pipeline without approval, every claim they make
+cites evidence in an append-only ledger, and a written set of seeded
+failures is checked in CI. See [Repair agents](#repair-agents).
+
 ## Layout
 
 ```
@@ -42,11 +49,13 @@ services/ingest            reads a source and stages the rows as Parquet
 services/quality           types and checks the rows (Polars), keeps rejected rows
 services/lakewriter        commits passing rows to DuckLake, once per run; table rollbacks
 services/gateway           the only public service: HTTP API, API keys, scopes, rate limits
+services/agents            repair agents: triage, investigator, fixer and reviewer, with an evidence ledger
 services/allinone          every service in one process
 parity/                    runs the unchanged Python test suite against the Rust services
 pipelines/sample/          the sample CSV as the first pipeline
 e2e/run.sh                 the Phase 1 end-to-end check
 security/ask-attacks.json  the Phase 3 attack questions; every one must be refused or masked
+security/repair-seeds.json the Phase 4 seeded failures; each must end in a tried fix or a hand-over
 docker/Dockerfile          one image recipe for every service (--build-arg SERVICE=...)
 docker-compose.yml         local Postgres, NATS and the services
 ```
@@ -187,6 +196,15 @@ New routes:
 | `GET /v1/rollbacks/{id}` | read | A rollback record: `requested`, `done` (with the new snapshot and row count) or `failed` (with the reason) |
 | `GET /v1/dead-letters?limit=` | admin | Events a service gave up on after every try, newest first, with the error |
 | `GET /v1/alerts?limit=` | admin | Alerts raised (failed runs, dead letters, high reject rates, failed rollbacks), and whether the webhook took them |
+| `GET /v1/whoami` | any key | The key's tenant, subject and scopes |
+| `GET /v1/runs/{id}/checks` | read | How a run's batch did on each check, and the columns the source sent |
+| `POST /v1/pipelines/{id}/trials` | repair or admin | `{"base_run_id", "change": {"columns", "checks", "column_map", "max_reject_fraction"}}`. Runs the failed run's batch again with the whole new config on a copy of the table, never committed. Answers 202 with the trial run |
+| `GET /v1/pipelines/{id}/versions` | read | Every config version of a pipeline, newest first, with who changed it and which incident it came from |
+| `GET /v1/incidents?state=&pipeline_id=&limit=` | read | Repair incidents, newest first |
+| `GET /v1/incidents/{id}` | read | One incident: the cause, the proposed fix, the trial and every ledger entry |
+| `POST /v1/incidents/{id}/approve` | admin | `{"rerun": true}` (the default). Applies the proposed fix as a new config version and, with `rerun`, runs the pipeline again |
+| `POST /v1/incidents/{id}/reject` | admin | `{"reason": "..."}` (up to 500 characters) |
+| `GET /v1/agents/settings`, `PUT /v1/agents/settings` | admin | The tenant's limits and its `auto_apply` list (only `column_map` and `reject_threshold` may be listed) |
 | `GET /metrics` | bearer `METRICS_TOKEN` | Prometheus metrics for the gateway. Answers 404 unless `METRICS_TOKEN` is set |
 
 `POST /v1/pipelines/{id}/runs` takes an optional body. With none, it is a
@@ -364,6 +382,70 @@ TypeScript CLI's settings keep working. `--local-model` uses `OLLAMA_URL` and
 over plain `http` to another host, never follows redirects, and strips
 control characters from everything it prints.
 
+## Repair agents
+
+The agents service (`services/agents`) listens for `run.failed`,
+`checks.degraded` and trial `batch.committed` events and works each failure
+as an incident, in four steps, each written to the evidence ledger:
+
+1. **Triage** sets the severity from the failed stage and the reject share.
+   It reads only.
+2. **Investigator** finds the cause: a renamed column (the source sends a
+   new header where a known column was), a type change (most rows fail one
+   column's type check), a bad file, an expired credential, a check that is
+   too strict (a small reject share just over the limit), or unknown.
+3. **Fixer** builds candidate fixes from rules: a column map, a wider type
+   (`bigint` to `double`, `date` to `timestamp`), or a reject share raised
+   to one and a half times what was seen, never above 5%. It starts a trial:
+   the same batch with the whole new config, written to an in-memory copy of
+   the table at its last good snapshot and never committed. The lake writer
+   refuses a column type change on a copy just as on the table, so a type
+   change ends in a hand-over.
+4. **Reviewer** compares the trial with the failed run and the last good
+   run. The trial must have committed, loaded at least half as many rows as
+   the last good run, kept its reject share within the limit, and the
+   fixer's claim must cite the trial run.
+
+A fix that passes waits in `awaiting_approval` until an admin approves or
+rejects it. On approval the catalog checks the new config, saves it as a new
+version (refusing it if the pipeline changed in the meantime) and runs the
+pipeline again. Anything the agents cannot fix (a bad file, an expired
+credential, a fix that failed its trial, a limit reached) is handed over
+with what they found.
+
+The rules that keep it safe:
+
+* The agents call the gateway with their own key, which must have `read` and
+  `repair` and must not have `admin` or `run`; they check this at start and
+  stop for good if it is wrong. They cannot approve their own fixes, change
+  live data, or read secrets.
+* Nothing reaches the live pipeline without an admin's approval, unless a
+  tenant lists a low-risk kind (`column_map`, `reject_threshold`) under
+  `auto_apply` in its settings. A type change is never applied by itself.
+* Every ledger entry cites at least one piece of evidence (a run, a check, a
+  schema, a snapshot, a sample, a log or a config version). The database
+  refuses an entry without evidence and refuses every update or delete.
+* An optional model (`AGENTS_MODEL_PROVIDER`, `none` by default) may only
+  reorder the candidates the rules built, by exact id. Source rows reach it
+  only as quoted strings, so instructions hidden in the data change nothing.
+* Each incident has limits on model calls, tokens and trials, and each tenant
+  on incidents and trials a day.
+
+The gate for this phase is `security/repair-seeds.json`: a renamed column, a
+type change, a bad file, an expired credential, a check that is too strict,
+and the first two again with instructions hidden in the rows.
+`cargo test -p cdq-agents --test gate` (needs `TEST_DATABASE_URL`) runs each
+one through the agents against real quality checks and checks that every
+proposed fix passed its trial or the incident was handed over, that nothing
+was approved, and that the hidden instructions changed nothing.
+
+Two choices differ from the plan. The agents reuse the ask service's model
+client instead of adding `rig-core` and `rmcp`: the model's only job is to
+rank a short list, which needs no agent framework, and fewer dependencies
+keep `cargo deny` and `cargo audit` simple. And the gateway keeps the legacy
+`/query` and `/schema` routes, because the parity check runs the Python
+tests against them.
+
 ## API keys
 
 * `API_KEY` keeps working as before. It acts for the default tenant with the
@@ -406,6 +488,15 @@ control characters from everything it prints.
 | `QUERY_PERSONAL_COLUMNS` | query | `name` | Comma-separated columns masked for keys without the admin scope in `/v1/ask` |
 | `QUERY_SQL_MAX_ROWS` | query | `1000` | Most rows a checked query may return; the guard lowers any larger `LIMIT` |
 | `ASK_GRPC_ADDR` | ask | `0.0.0.0:50054` | Where the ask service listens |
+| `AGENTS_GRPC_URL` | gateway | not set | The agents service. Without it, the incident and settings routes answer 503 (the all-in-one binary sets it when `AGENTS_API_KEY` is set) |
+| `AGENTS_GRPC_ADDR` | agents | `0.0.0.0:50056` | Where the agents service listens |
+| `AGENTS_API_KEY` | agents, all-in-one | not set | A gateway key made with `--scopes read,repair`. Without it the agents open no incidents |
+| `GATEWAY_URL` | agents | `http://127.0.0.1:8000` | Where the agents call the gateway (the all-in-one binary sets it) |
+| `AGENTS_MODEL_PROVIDER`, `AGENTS_MODEL_URL`, `AGENTS_MODEL`, `AGENTS_MODEL_API_KEY`, `AGENTS_MODEL_TIMEOUT_MS` | agents | `none` | The optional model that only reorders candidate fixes; same providers as `ASK_MODEL_*` |
+| `AGENTS_MAX_MODEL_CALLS`, `AGENTS_MAX_TOKENS`, `AGENTS_MAX_TRIALS` | agents | `4`, `20000`, `2` | Limits per incident, for tenants without settings of their own |
+| `AGENTS_MAX_INCIDENTS_PER_DAY`, `AGENTS_MAX_TRIALS_PER_DAY` | agents | `50`, `20` | Limits per tenant per day |
+| `AGENTS_HTTP_TIMEOUT_MS` | agents | `15000` | Time limit for each call to the gateway |
+| `QUALITY_DEGRADED_FRACTION` | quality | `0.1` | A batch that passes with more rejected rows than this still raises `checks.degraded` for the agents |
 | `ASK_GRPC_URL` | gateway | not set | The ask service. Without it, `/v1/ask` answers 503 (the all-in-one binary sets it) |
 | `ASK_MODEL_PROVIDER` | ask | `ollama` | `ollama`, `openai` (any OpenAI-style API) or `none` |
 | `ASK_MODEL_URL`, `ASK_MODEL` | ask | `http://127.0.0.1:11434`, `llama3` for Ollama | Required for `openai` |
@@ -432,7 +523,7 @@ control characters from everything it prints.
 
 ## Setup that is yours to do
 
-Nothing in Phases 0 to 3 needs a paid service or a new account, and
+Nothing in Phases 0 to 4 needs a paid service or a new account, and
 nothing has been created for you. When you want the database and events on a
 host:
 
@@ -491,3 +582,12 @@ once the parity check is green.
    `ASK_MODEL_API_KEY` secret. A hosted API sees each question and the
    column names and known values in the prompt, never the rows. Without a
    model, `/v1/ask` still runs SQL and everything else keeps working.
+10. **Repair agents (Phase 4).** Make the agents' key with
+    `cdq-gateway keys create --user agents --scopes read,repair` and set it
+    as the `AGENTS_API_KEY` secret on the agents service (or the all-in-one
+    binary). Set `AGENTS_GRPC_URL` on the gateway when the agents run apart.
+    Approving fixes needs an admin key. If you want some low-risk fixes
+    applied without approval, list `column_map` or `reject_threshold` under
+    `auto_apply` with `PUT /v1/agents/settings`; by default nothing is. A
+    model is optional and works like the ask service's; a hosted one sees
+    the cause, the candidate fixes and a few quoted rows.

@@ -268,6 +268,48 @@ impl Contract {
     }
 }
 
+/// Most entries in a pipeline's column map.
+pub const MAX_COLUMN_MAP: usize = 64;
+
+/// Phase 4: renames applied to a batch's columns before its checks, source
+/// column name to table column name, for example `{"hours_worked":"hours"}`.
+/// A repair agent proposes one when a source renames a column.
+pub type ColumnMap = BTreeMap<String, String>;
+
+/// Parses and validates a column map from its stored JSON (empty text or
+/// `{}` for none). Source names are any text of 1 to 128 characters without
+/// control characters; table names must be valid column names, and no two
+/// source columns may map to the same table column.
+pub fn parse_column_map(json: &str) -> Result<ColumnMap, String> {
+    if json.trim().is_empty() {
+        return Ok(ColumnMap::new());
+    }
+    let map: ColumnMap = serde_json::from_str(json)
+        .map_err(|e| format!("column_map must be a JSON object of names: {e}"))?;
+    if map.len() > MAX_COLUMN_MAP {
+        return Err(format!("column_map has at most {MAX_COLUMN_MAP} entries"));
+    }
+    let mut targets = std::collections::BTreeSet::new();
+    for (from, to) in &map {
+        let len = from.chars().count();
+        if len == 0 || len > 128 || from.chars().any(char::is_control) {
+            return Err("column_map source names are 1 to 128 characters".into());
+        }
+        if !is_valid_ident(to) {
+            return Err(format!(
+                "column_map target {to:?} must be a lower-case name of letters, digits and underscores"
+            ));
+        }
+        if from == to {
+            return Err(format!("column_map maps {from:?} to itself"));
+        }
+        if !targets.insert(to.as_str()) {
+            return Err(format!("column_map maps two columns to {to:?}"));
+        }
+    }
+    Ok(map)
+}
+
 /// Table and column names: a lower-case SQL identifier of at most 63 bytes.
 pub fn is_valid_ident(value: &str) -> bool {
     let mut bytes = value.bytes();
@@ -330,6 +372,19 @@ mod tests {
         assert!(contract(r#"{"columns":{"id":"bigint"},"max_reject_fraction":2}"#).is_err());
         assert!(contract(r#"{"columns":{"id":"varchar"}}"#).is_err());
         assert!(contract(r#"{"columns":{"id":"bigint"},"checks":[{"check":"not_null","column":"id","extra":1}]}"#).is_err());
+    }
+
+    #[test]
+    fn column_maps_are_checked() {
+        assert!(parse_column_map("").unwrap().is_empty());
+        assert_eq!(
+            parse_column_map(r#"{"Hours Worked":"hours"}"#).unwrap()["Hours Worked"],
+            "hours"
+        );
+        assert!(parse_column_map(r#"{"a":"Bad"}"#).is_err());
+        assert!(parse_column_map(r#"{"a":"x","b":"x"}"#).is_err());
+        assert!(parse_column_map(r#"{"x":"x"}"#).is_err());
+        assert!(parse_column_map(r#"["x"]"#).is_err());
     }
 
     #[test]

@@ -31,16 +31,21 @@ pub enum Scope {
     Run,
     /// Register sources and pipelines, manage keys.
     Admin,
+    /// Phase 4: the repair agents' own scope. Read run and check records,
+    /// start trial runs on copies and nothing else: no live runs, no
+    /// approvals, no key or pipeline changes.
+    Repair,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 3] = [Scope::Read, Scope::Run, Scope::Admin];
+    pub const ALL: [Scope; 4] = [Scope::Read, Scope::Run, Scope::Admin, Scope::Repair];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Scope::Read => "read",
             Scope::Run => "run",
             Scope::Admin => "admin",
+            Scope::Repair => "repair",
         }
     }
 }
@@ -58,7 +63,10 @@ impl FromStr for Scope {
             "read" => Ok(Scope::Read),
             "run" => Ok(Scope::Run),
             "admin" => Ok(Scope::Admin),
-            other => Err(format!("unknown scope {other:?}; use read, run or admin")),
+            "repair" => Ok(Scope::Repair),
+            other => Err(format!(
+                "unknown scope {other:?}; use read, run, admin or repair"
+            )),
         }
     }
 }

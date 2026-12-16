@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "cdq/events/v1/events.proto",
         "cdq/quality/v1/quality.proto",
         "cdq/ask/v1/ask.proto",
+        "cdq/agents/v1/agents.proto",
     ];
     for file in &files {
         println!("cargo:rerun-if-changed={}", root.join(file).display());

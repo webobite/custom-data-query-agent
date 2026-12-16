@@ -153,6 +153,7 @@ custom-data-query-agent/
 │
 ├── proto/, crates/, services/  # Rust rebuild: gateway, query, ask, catalog and pipeline services, the cdq CLI
 ├── security/ask-attacks.json   # Attack questions /v1/ask must refuse (checked in CI)
+├── security/repair-seeds.json  # Seeded failures the repair agents must handle (checked in CI)
 ├── parity/                 # Runs the Python tests against the Rust services
 └── docker/, docker-compose.yml # Rust images and the local stack
 ```
@@ -164,7 +165,9 @@ Phase 0 adds a gateway that serves the same API, a DuckDB query service, a
 Postgres catalog, NATS events through an outbox, per-user API keys and an
 all-in-one binary. Phases 1 and 2 add the data pipeline. Phase 3 adds
 `POST /v1/ask` (questions in plain language, checked by a SQL guard, with
-personal columns masked and every question audited) and the Rust CLI. See [docs/rust-services.md](docs/rust-services.md) for how
+personal columns masked and every question audited) and the Rust CLI. Phase 4
+adds repair agents that find why a run failed, try a config fix on a copy of
+the table and wait for an admin to approve it. See [docs/rust-services.md](docs/rust-services.md) for how
 to run them, every setting, and the setup that is yours to do.
 
 ## 🔧 Configuration

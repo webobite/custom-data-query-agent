@@ -14,6 +14,7 @@ pub mod alerts;
 mod grpc;
 pub mod operations;
 pub mod progress;
+pub mod repairs;
 pub mod runs;
 mod util;
 
@@ -140,6 +141,17 @@ pub async fn serve(
                 Arc::new(operations::DeadLetterHandler::new(pool.clone())),
                 stop_rx.clone(),
             )));
+            let fixes = ConsumerSettings::from_env(
+                cdq_outbox::nats::REPAIRS_STREAM,
+                repairs::FIXES,
+                "fix.approved.>",
+            )?;
+            tasks.push(tokio::spawn(run_consumer(
+                js.clone(),
+                fixes,
+                Arc::new(repairs::FixApprovedHandler::new(pool.clone())),
+                stop_rx.clone(),
+            )));
             tasks.push(tokio::spawn(run_consumer(
                 js,
                 rollbacks,
@@ -147,7 +159,7 @@ pub async fn serve(
                 stop_rx.clone(),
             )));
             tracing::info!(
-                "connected to NATS; outbox relay, run progress, dead letters and rollbacks started"
+                "connected to NATS; outbox relay, run progress, dead letters, rollbacks and fixes started"
             );
         }
         None => {

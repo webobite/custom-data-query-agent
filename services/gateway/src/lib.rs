@@ -1,7 +1,7 @@
 //! The gateway: the only service reachable from outside.
 //!
 //! It checks API keys, scopes and rate limits, serves the HTTP API and calls
-//! the query, catalog and quality services over gRPC with a short-lived signed token
+//! the query, catalog, quality, ask and agents services over gRPC with a short-lived signed token
 //! that names the tenant and the caller.
 
 mod auth;
@@ -9,6 +9,7 @@ mod error;
 mod limits;
 mod model;
 mod pipelines;
+mod repairs;
 mod routes;
 pub mod settings;
 
@@ -21,6 +22,7 @@ use axum::Router;
 use axum::routing::{get, post};
 use cdq_common::AuthContext;
 use cdq_common::internal_auth::InternalKey;
+use cdq_contracts::agents::v1::agents_service_client::AgentsServiceClient;
 use cdq_contracts::ask::v1::ask_service_client::AskServiceClient;
 use cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient;
 use cdq_contracts::quality::v1::quality_service_client::QualityServiceClient;
@@ -55,6 +57,7 @@ pub struct AppState {
     catalog: Option<CatalogServiceClient<Channel>>,
     quality: Option<QualityServiceClient<Channel>>,
     ask: Option<AskServiceClient<Channel>>,
+    agents: Option<AgentsServiceClient<Channel>>,
     pool: Option<PgPool>,
 }
 
@@ -168,6 +171,12 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         .map(|url| channel(url, settings.grpc_timeout_ms).map(AskServiceClient::new))
         .transpose()?;
 
+    let agents = settings
+        .agents_url
+        .as_deref()
+        .map(|url| channel(url, settings.grpc_timeout_ms).map(AgentsServiceClient::new))
+        .transpose()?;
+
     let auth = Authenticator::new(&settings, pool.clone());
     if !auth.keys_required() {
         tracing::warn!(
@@ -197,6 +206,7 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         catalog,
         quality,
         ask,
+        agents,
         pool,
     }))
 }
@@ -235,6 +245,30 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/dead-letters", get(routes::list_dead_letters))
         .route("/v1/alerts", get(routes::list_alerts))
         .route("/v1/schedules/run-due", post(routes::run_due))
+        .route("/v1/whoami", get(repairs::whoami))
+        .route("/v1/runs/{run_id}/checks", get(repairs::run_checks))
+        .route(
+            "/v1/pipelines/{pipeline_id}/trials",
+            post(repairs::start_trial),
+        )
+        .route(
+            "/v1/pipelines/{pipeline_id}/versions",
+            get(repairs::list_versions),
+        )
+        .route("/v1/incidents", get(repairs::list_incidents))
+        .route("/v1/incidents/{incident_id}", get(repairs::get_incident))
+        .route(
+            "/v1/incidents/{incident_id}/approve",
+            post(repairs::approve_incident),
+        )
+        .route(
+            "/v1/incidents/{incident_id}/reject",
+            post(repairs::reject_incident),
+        )
+        .route(
+            "/v1/agents/settings",
+            get(repairs::get_settings).put(repairs::put_settings),
+        )
         .route("/metrics", get(routes::metrics))
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)

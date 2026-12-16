@@ -39,6 +39,10 @@ pub enum ApiError {
     Forbidden,
     NotFound(&'static str),
     Conflict(&'static str),
+    /// The record is not in a state that allows the request (Phase 4: for
+    /// example approving an incident that is not awaiting approval). The
+    /// message comes from the service that refused, never from user input.
+    Precondition(String),
     PayloadTooLarge,
     BadRequest(&'static str),
     TooManyRequests {
@@ -72,6 +76,7 @@ impl IntoResponse for ApiError {
             ),
             ApiError::NotFound(what) => (StatusCode::NOT_FOUND, json!({ "detail": what })),
             ApiError::Conflict(what) => (StatusCode::CONFLICT, json!({ "detail": what })),
+            ApiError::Precondition(what) => (StatusCode::CONFLICT, json!({ "detail": what })),
             ApiError::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({ "error": "Request body too large" }),
@@ -118,6 +123,12 @@ impl From<tonic::Status> for ApiError {
             Code::NotFound => ApiError::NotFound("Not found"),
             Code::AlreadyExists => ApiError::Conflict("A record with that name already exists"),
             Code::PermissionDenied => ApiError::Forbidden,
+            Code::FailedPrecondition => {
+                ApiError::Precondition(status.message().chars().take(300).collect())
+            }
+            Code::ResourceExhausted => ApiError::TooManyRequests {
+                retry_after_secs: 60,
+            },
             Code::DeadlineExceeded => ApiError::Timeout,
             code => {
                 tracing::error!(?code, message = status.message(), "internal call failed");
