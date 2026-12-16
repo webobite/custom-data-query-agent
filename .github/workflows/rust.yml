@@ -186,7 +186,9 @@ jobs:
   image:
     name: Container (build and smoke test)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Two release builds, each compiling DuckDB from C++ source. Phase 1 took
+    # about 28 minutes; Phase 2's tracing and HTTP crates add a few more.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
