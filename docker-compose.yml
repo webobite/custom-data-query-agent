@@ -4,6 +4,8 @@
 #   docker compose up --build       # Postgres, NATS and every service
 #   CDQ_API_KEY=$API_KEY pipelines/sample/create.sh   # load the sample CSV
 #   docker compose --profile allinone up --build allinone   # one container instead
+#   docker compose --profile oidc up --build   # adds Keycloak for sign-in (Phase 5)
+#   docker compose up --build --scale query=2  # more copies; callers spread over them
 #
 # The gateway listens on http://localhost:8000. Nothing here is for production:
 # Postgres has a fixed local password and NATS has no auth.
@@ -108,6 +110,12 @@ services:
       ASK_GRPC_URL: http://ask:50054
       AGENTS_GRPC_URL: http://agents:50056
       METRICS_TOKEN: ${METRICS_TOKEN:-}
+      # Phase 5 sign-in. Empty turns it off. With the oidc profile, set
+      # OIDC_ISSUER=http://localhost:8180/realms/cdq in .env.
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_INTERNAL_URL: ${OIDC_INTERNAL_URL:-http://keycloak:8080}
+      OIDC_ALLOW_HTTP: ${OIDC_ALLOW_HTTP:-true}
+      TENANT_RATE_LIMIT_PER_MINUTE: ${TENANT_RATE_LIMIT_PER_MINUTE:-3000}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -163,6 +171,21 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       nats: { condition: service_healthy }
+
+  # Phase 5: a local sign-in provider for the web UI at /ui/. Local only:
+  # it runs in dev mode with a fixed admin password and plain http.
+  keycloak:
+    profiles: [oidc]
+    image: quay.io/keycloak/keycloak:26.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin-local-only
+      # Browsers reach it at localhost:8180; the gateway at keycloak:8080.
+      KC_HOSTNAME: http://localhost:8180
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+    ports: ["127.0.0.1:8180:8080"]
+    volumes: ["./deploy/keycloak/cdq-realm.json:/opt/keycloak/data/import/cdq-realm.json:ro"]
 
   allinone:
     profiles: [allinone]

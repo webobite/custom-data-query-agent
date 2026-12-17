@@ -1,0 +1,107 @@
+# Autoscaling with KEDA (https://keda.sh), one rule set per service, each on
+# the signal the plan names for it:
+#   gateway, query: CPU and requests per copy
+#   ask:            requests waiting on the model
+#   ingest, quality: event backlog in NATS JetStream
+# catalog, agents and lakewriter stay at one copy at stage 1: catalog runs
+# the scheduler, agents keep their own budget, and the lake writer commits
+# table versions one at a time.
+#
+# Change PROMETHEUS and the NATS monitoring address to yours.
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: gateway
+spec:
+  scaleTargetRef: { name: gateway }
+  minReplicaCount: 2
+  maxReplicaCount: 6
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown: { stabilizationWindowSeconds: 300 }
+  triggers:
+    - type: cpu
+      metricType: Utilization
+      metadata: { value: "70" }
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        # Requests per second across all copies; KEDA divides by the
+        # threshold to get the copies needed (about 40 a second each).
+        query: sum(rate(cdq_http_requests_total{namespace="cdq"}[1m]))
+        threshold: "40"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: query
+spec:
+  scaleTargetRef: { name: query }
+  minReplicaCount: 2
+  maxReplicaCount: 6
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown: { stabilizationWindowSeconds: 300 }
+  triggers:
+    - type: cpu
+      metricType: Utilization
+      metadata: { value: "70" }
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        # Queries running at once across all copies; each copy is sized for
+        # about 6 (QUERY_THREADS and memory).
+        query: sum(cdq_query_inflight{namespace="cdq"})
+        threshold: "6"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ask
+spec:
+  scaleTargetRef: { name: ask }
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring:9090
+        # Questions waiting on the model across all copies.
+        query: sum(cdq_ask_model_inflight{namespace="cdq"})
+        threshold: "8"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ingest
+spec:
+  scaleTargetRef: { name: ingest }
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  triggers:
+    - type: nats-jetstream
+      metadata:
+        natsServerMonitoringEndpoint: nats.nats.svc.cluster.local:8222
+        account: $G
+        stream: CDQ_RUNS
+        consumer: ingest
+        lagThreshold: "20"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: quality
+spec:
+  scaleTargetRef: { name: quality }
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  triggers:
+    - type: nats-jetstream
+      metadata:
+        natsServerMonitoringEndpoint: nats.nats.svc.cluster.local:8222
+        account: $G
+        stream: CDQ_BATCHES
+        consumer: quality
+        lagThreshold: "20"

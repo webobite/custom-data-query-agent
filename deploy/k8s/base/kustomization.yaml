@@ -1,0 +1,26 @@
+# The services without autoscaling or a namespace. Overlays add those.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs: { app.kubernetes.io/part-of: cdq }
+resources:
+  - config.yaml
+  - gateway.yaml
+  - query.yaml
+  - ask.yaml
+  - catalog.yaml
+  - quality.yaml
+  - agents.yaml
+  - ingest.yaml
+  - lakewriter.yaml
+  - network.yaml
+  - disruption.yaml
+images:
+  - { name: cdq-gateway, newName: ghcr.io/webobite/cdq-gateway, newTag: latest }
+  - { name: cdq-query, newName: ghcr.io/webobite/cdq-query, newTag: latest }
+  - { name: cdq-ask, newName: ghcr.io/webobite/cdq-ask, newTag: latest }
+  - { name: cdq-catalog, newName: ghcr.io/webobite/cdq-catalog, newTag: latest }
+  - { name: cdq-quality, newName: ghcr.io/webobite/cdq-quality, newTag: latest }
+  - { name: cdq-agents, newName: ghcr.io/webobite/cdq-agents, newTag: latest }
+  - { name: cdq-ingest, newName: ghcr.io/webobite/cdq-ingest, newTag: latest }
+  - { name: cdq-lakewriter, newName: ghcr.io/webobite/cdq-lakewriter, newTag: latest }

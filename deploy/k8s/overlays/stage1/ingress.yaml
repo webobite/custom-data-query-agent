@@ -1,0 +1,17 @@
+# The only way in from outside. Change the host and the TLS secret.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: gateway
+spec:
+  tls:
+    - hosts: [cdq.example.com]
+      secretName: cdq-tls
+  rules:
+    - host: cdq.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service: { name: gateway, port: { name: http } }
