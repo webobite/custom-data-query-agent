@@ -446,6 +446,105 @@ keep `cargo deny` and `cargo audit` simple. And the gateway keeps the legacy
 `/query` and `/schema` routes, because the parity check runs the Python
 tests against them.
 
+## Scale, sign-in and the web UI (Phase 5)
+
+### Each service on its own
+
+Every service runs as its own process and can run as many copies as it
+needs. Callers of a gRPC service (the gateway, the ask service) look its
+name up every `GRPC_DNS_REFRESH_SECS` (15) and spread calls over every
+address the name gives, so a second query copy takes load as soon as it
+starts. A list such as `QUERY_GRPC_URL=http://10.0.0.5:50051,http://10.0.0.6:50051`
+works too. In Kubernetes the gRPC services are headless for this reason; on
+Render the callers use `<name>-discovery`; in docker compose,
+`docker compose up --scale query=2` is enough.
+
+Deploy files, none of which is applied by anything here:
+
+* `deploy/k8s/overlays/stage1`: the stage 1 layout from the plan (gateway
+  and query 2 copies, the rest 1) with KEDA rules that scale each service
+  on its own signal: gateway and query on CPU and requests, ask on
+  questions waiting for the model (`cdq_ask_model_inflight`), ingest and
+  quality on their NATS backlog. Only the gateway takes traffic from
+  outside; everything runs as non-root with a read-only root filesystem.
+  `kubectl kustomize deploy/k8s/overlays/stage1` shows what it would make.
+* `deploy/render/render.stage1.yaml`: the same layout as a Render Blueprint.
+  Render scales on CPU and memory only, and only on a paid workspace.
+
+### Tenants
+
+Each tenant has its own limits on top of each key's:
+
+* the gateway limits all of one tenant's requests together
+  (`TENANT_RATE_LIMIT_PER_MINUTE`), so one tenant cannot use up a copy;
+* the query service runs at most `QUERY_TENANT_MAX_CONCURRENT` queries per
+  tenant at once; a query that waits longer than `QUERY_QUEUE_WAIT_MS` for a
+  slot gets 429 and can try again;
+* the query service serves its data only to `QUERY_DATA_TENANT` (the
+  default tenant). Before Phase 5 it served the sample data to every
+  tenant.
+
+### Result cache
+
+The query service keeps recent answers to `/v1/query` and `/v1/ask` SQL in
+memory, by tenant, data version and the exact request, for
+`QUERY_CACHE_TTL_SECS`. Answers are never shared between tenants or between
+admin and masked views. Until the query service reads the lake, the data
+version is a hash of the data file; it will be the lake snapshot id then.
+`cdq_query_cache_total{result}` counts hits and misses.
+
+### Sign-in
+
+With `OIDC_ISSUER` set, the gateway also takes access tokens from an OpenID
+Connect provider such as Keycloak, as `Authorization: Bearer`. It checks
+the signature against the provider's published keys, the issuer, the
+audience (`OIDC_AUDIENCE`, default `cdq-api`) and the expiry. Roles named
+`cdq-read`, `cdq-run` and `cdq-admin` become scopes; `repair` is never given
+through sign-in. In multi-tenant mode the tenant comes from the `tenant`
+claim, and a token without one is refused. API keys keep working beside it.
+
+Try it locally:
+
+```sh
+echo OIDC_ISSUER=http://localhost:8180/realms/cdq >> .env
+docker compose --profile oidc up --build
+```
+
+Then open http://localhost:8180, sign in as `admin` / `admin-local-only`,
+add a user to the `cdq` realm, give them the `cdq-read` role (and a `tenant`
+attribute in multi-tenant mode), and sign in at http://localhost:8000/ui/.
+
+### The web UI
+
+`/ui/` lists repair incidents and shows each fix's evidence chain: what
+started it, each agent's finding with its evidence and tool calls, the fix
+and its change, the trial run, and who decided. It only reads, and sees
+what the signed-in person or key may see. Approving a fix stays with the API
+and the CLI. People sign in through the provider (authorization code with
+PKCE, no client secret) or paste an API key, which stays in that browser
+tab. The page loads nothing from other sites and its content policy allows
+scripts from the gateway only. `UI_ENABLED=false` turns it off.
+
+### The load test (Phase 5 gate)
+
+`loadtest/run-stage1.sh` starts the request path in the stage 1 layout on
+one machine (gateway x2, query x2, ask x1, each its own process), makes 50
+per-user keys, and sends a fixed rate of requests: 70% `/v1/query` with
+varied filters, 15% `/v1/ask` with SQL and 15% `/v1/ask` with a question. A
+stand-in model answers questions after 1.5 to 2 seconds, about what a hosted
+model takes. The goals are p95 `/v1/query` under 300 ms, p95 `/v1/ask` under
+3 s and at most 1% errors; the script exits non-zero when one is missed,
+and CI runs it on every push.
+
+```sh
+DATABASE_URL=postgres://cdq:ci@127.0.0.1:5432/cdq loadtest/run-stage1.sh
+RATE=100 DURATION=300 loadtest/run-stage1.sh   # other figures
+```
+
+The default rate, 50 requests a second, assumes 1,000 people each sending
+about 3 requests a minute at a busy moment. `cdq-load run --help` lists the
+other options; point `--target` at a hosted gateway to test a real host.
+
 ## API keys
 
 * `API_KEY` keeps working as before. It acts for the default tenant with the
@@ -506,6 +605,16 @@ tests against them.
 | `TENANCY_MODE` | all | `single` | `single` or `multi`. In single mode every key belongs to `DEFAULT_TENANT` |
 | `DEFAULT_TENANT` | all | `default` | Lower-case letters, digits and dashes |
 | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST` | gateway | `300`, `100` | Per key, or per address without a key. Answers 429 with `Retry-After` |
+| `GRPC_DNS_REFRESH_SECS` | gateway, ask | `15` | How often callers look up every copy of a gRPC service |
+| `TENANT_RATE_LIMIT_PER_MINUTE`, `TENANT_RATE_LIMIT_BURST` | gateway | `6000`, `1000` | All of one tenant's requests together, per gateway copy. `0` turns it off |
+| `QUERY_DATA_TENANT` | query | `DEFAULT_TENANT` | The tenant the data file belongs to; others get 404 |
+| `QUERY_TENANT_MAX_CONCURRENT`, `QUERY_QUEUE_WAIT_MS` | query | `8`, `2000` | Queries one tenant may run at once per copy, and how long one waits for a slot before 429 |
+| `QUERY_CACHE_MAX_MB`, `QUERY_CACHE_TTL_SECS` | query | `64`, `300` | Size and lifetime of the result cache. `0` MB turns it off |
+| `OIDC_ISSUER` | gateway | not set | Turns on sign-in through this OpenID Connect provider. Must be `https` unless `OIDC_ALLOW_HTTP=true` |
+| `OIDC_AUDIENCE`, `OIDC_ROLE_PREFIX`, `OIDC_TENANT_CLAIM` | gateway | `cdq-api`, `cdq-`, `tenant` | What tokens must carry, which roles become scopes, and the tenant claim |
+| `OIDC_UI_CLIENT_ID` | gateway | `cdq-ui` | The public client the web UI signs in with |
+| `OIDC_INTERNAL_URL` | gateway | not set | Where the gateway reaches the provider when browsers use another address (docker compose) |
+| `UI_ENABLED` | gateway | `true` | Serve the web UI at `/ui/` |
 | `TRUST_PROXY_HEADERS` | gateway | `false` | Use `X-Forwarded-For` for rate limits; only behind a proxy that sets it (Render does) |
 | `ALLOWED_ORIGINS` | gateway | empty | CORS origins |
 | `LOG_LEVEL`, `LOG_FORMAT` | all | `info`, `pretty` | `LOG_FORMAT=json` for hosts that collect logs |
@@ -523,7 +632,7 @@ tests against them.
 
 ## Setup that is yours to do
 
-Nothing in Phases 0 to 4 needs a paid service or a new account, and
+Nothing in Phases 0 to 5 needs a paid service or a new account, and
 nothing has been created for you. When you want the database and events on a
 host:
 
@@ -591,3 +700,19 @@ once the parity check is green.
     `auto_apply` with `PUT /v1/agents/settings`; by default nothing is. A
     model is optional and works like the ask service's; a hosted one sees
     the cause, the candidate fixes and a few quoted rows.
+11. **Stage 1 hosting (Phase 5).** Running each service on its own needs a
+    paid plan somewhere; nothing here has bought one. On Render, a paid
+    workspace runs private services and more than one copy, and a
+    Professional one autoscales; load `deploy/render/render.stage1.yaml` as
+    a Blueprint. On Kubernetes, install KEDA and Prometheus, create the
+    `cdq-secrets` Secret (`kubectl -n cdq create secret generic cdq-secrets
+    --from-literal=INTERNAL_TOKEN_SECRET=... --from-literal=DATABASE_URL=...`),
+    change the host in `ingress.yaml` and apply the stage 1 overlay. Either
+    way, run `cdq-load run --target https://your-host ...` against it before
+    you rely on it; the CI figures come from one machine.
+12. **Sign-in provider (Phase 5).** Keycloak in docker compose is for trying
+    it out. For real use, run Keycloak yourself or use a hosted provider,
+    create a public client for the UI with PKCE and the redirect
+    `https://your-gateway/ui/`, an audience mapper for `cdq-api`, the
+    `cdq-read`, `cdq-run` and `cdq-admin` roles, and set `OIDC_ISSUER` on the
+    gateway. `deploy/keycloak/cdq-realm.json` is a starting point.

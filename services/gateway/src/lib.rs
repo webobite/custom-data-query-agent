@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use cdq_common::AuthContext;
 use cdq_common::internal_auth::InternalKey;
 use cdq_contracts::agents::v1::agents_service_client::AgentsServiceClient;
@@ -363,6 +364,13 @@ pub async fn serve(
         }
     });
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    // Without TCP_NODELAY a response written in two parts can wait for the
+    // client's delayed ACK (about 40 ms). The gRPC clients already set it.
+    let listener = listener.tap_io(|tcp| {
+        if let Err(err) = tcp.set_nodelay(true) {
+            tracing::debug!(error = %err, "could not set TCP_NODELAY");
+        }
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;

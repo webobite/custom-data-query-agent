@@ -233,7 +233,16 @@ impl Oidc {
             tracing::warn!(status = %response.status(), "the OIDC provider refused a request");
             return Err(unavailable());
         }
-        response.json::<T>().await.map_err(|e| {
+        // Discovery documents and key sets are small; refuse anything big.
+        let bytes = response.bytes().await.map_err(|e| {
+            tracing::warn!(error = %e, "could not read the OIDC provider's answer");
+            unavailable()
+        })?;
+        if bytes.len() > 256 * 1024 {
+            tracing::warn!("the OIDC provider's answer is too large");
+            return Err(unavailable());
+        }
+        serde_json::from_slice::<T>(&bytes).map_err(|e| {
             tracing::warn!(error = %e, "the OIDC provider sent something unexpected");
             unavailable()
         })

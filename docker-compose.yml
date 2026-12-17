@@ -115,7 +115,7 @@ services:
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_INTERNAL_URL: ${OIDC_INTERNAL_URL:-http://keycloak:8080}
       OIDC_ALLOW_HTTP: ${OIDC_ALLOW_HTTP:-true}
-      TENANT_RATE_LIMIT_PER_MINUTE: ${TENANT_RATE_LIMIT_PER_MINUTE:-3000}
+      TENANT_RATE_LIMIT_PER_MINUTE: ${TENANT_RATE_LIMIT_PER_MINUTE:-6000}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
       postgres: { condition: service_healthy }

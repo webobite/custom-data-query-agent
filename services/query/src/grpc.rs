@@ -32,6 +32,7 @@ struct TenantSlots {
 }
 
 /// A query slot, held while the query runs. Keeps the in-flight gauge true.
+#[derive(Debug)]
 struct Slot {
     _permit: OwnedSemaphorePermit,
 }
@@ -540,5 +541,92 @@ mod tests {
             join_date: None,
         });
         assert!(to_query(r).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tenant_tests {
+    use std::io::Write;
+
+    use super::*;
+    use pb::query_service_server::QueryService;
+
+    fn service(tenant_max: usize) -> (QueryGrpc, tempfile::NamedTempFile) {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(
+            b"id,name,department,project_hours,join_date,status,role\n\
+              1,Alice,Engineering,120,2023-01-15,active,Dev\n\
+              2,Bob,Sales,80,2022-07-01,active,Rep\n",
+        )
+        .unwrap();
+        let settings = Settings {
+            grpc_addr: String::new(),
+            data_file: file.path().to_path_buf(),
+            memory_limit_mb: 128,
+            threads: 1,
+            timeout_ms: 5_000,
+            personal_columns: vec![],
+            sql_max_rows: 100,
+            data_tenant: "default".into(),
+            tenant_max_concurrent: tenant_max,
+            queue_wait_ms: 50,
+            cache_max_bytes: 1024 * 1024,
+            cache_ttl_secs: 60,
+        };
+        let engine = Arc::new(Engine::load(&settings).unwrap());
+        (QueryGrpc::new(Some(engine), &settings), file)
+    }
+
+    fn as_tenant<T>(tenant: &str, msg: T) -> Request<T> {
+        let mut r = Request::new(msg);
+        r.extensions_mut().insert(AuthContext {
+            tenant_id: tenant.into(),
+            subject: "test".into(),
+            scopes: vec![Scope::Read],
+        });
+        r
+    }
+
+    fn sql() -> pb::RunSqlRequest {
+        pb::RunSqlRequest {
+            sql: "SELECT count(*) AS n FROM employees".into(),
+            limit: 10,
+            offset: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn other_tenants_see_no_data() {
+        let (svc, _f) = service(4);
+        let ok = svc.run_sql(as_tenant("default", sql())).await.unwrap();
+        assert_eq!(ok.get_ref().total_rows, 1);
+        let err = svc.run_sql(as_tenant("acme", sql())).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let err = svc
+            .describe_sql_tables(as_tenant("acme", pb::DescribeSqlTablesRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn repeated_sql_is_served_from_the_cache() {
+        let (svc, _f) = service(4);
+        let first = svc.run_sql(as_tenant("default", sql())).await.unwrap();
+        let second = svc.run_sql(as_tenant("default", sql())).await.unwrap();
+        assert_eq!(first.get_ref(), second.get_ref());
+        assert_eq!(svc.sql.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_busy_tenant_waits_then_is_told_to_retry() {
+        let slots = TenantSlots::new(1, 50);
+        let held = slots.acquire("acme").await.unwrap();
+        let err = slots.acquire("acme").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        // Another tenant is not held up.
+        let _other = slots.acquire("globex").await.unwrap();
+        drop(held);
+        let _again = slots.acquire("acme").await.unwrap();
     }
 }
