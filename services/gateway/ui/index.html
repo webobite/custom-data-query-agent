@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Data query agent: repairs</title>
+<link rel="stylesheet" href="/ui/app.css">
+<script src="/ui/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Repairs</h1>
+  <div id="who" class="muted"></div>
+  <button id="signout" type="button" hidden>Sign out</button>
+</header>
+<main>
+  <section id="signin" hidden>
+    <h2>Sign in</h2>
+    <p id="oidc-box" hidden><button id="oidc-signin" type="button">Sign in with your organisation</button></p>
+    <form id="key-form">
+      <label for="key">Or use an API key</label>
+      <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="cdq_…">
+      <button type="submit">Use key</button>
+      <p class="muted">The key stays in this browser tab and is forgotten when you close it.</p>
+    </form>
+  </section>
+  <section id="list" hidden>
+    <div class="bar">
+      <label for="state">Show</label>
+      <select id="state">
+        <option value="">All incidents</option>
+        <option value="awaiting_approval">Waiting for approval</option>
+        <option value="handed_over">Handed to a person</option>
+        <option value="applied">Applied</option>
+        <option value="rejected">Rejected</option>
+      </select>
+      <button id="refresh" type="button">Refresh</button>
+    </div>
+    <table>
+      <thead><tr><th>When</th><th>Pipeline</th><th>State</th><th>Summary</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <p id="empty" class="muted" hidden>No incidents yet.</p>
+  </section>
+  <section id="detail" hidden>
+    <p><a href="#/">Back to all incidents</a></p>
+    <div id="chain"></div>
+  </section>
+  <p id="error" role="alert" hidden></p>
+</main>
+</body>
+</html>

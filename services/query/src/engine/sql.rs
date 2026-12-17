@@ -320,6 +320,11 @@ mod tests {
             timeout_ms: 5_000,
             personal_columns: vec!["name".into()],
             sql_max_rows: 2,
+            data_tenant: "default".into(),
+            tenant_max_concurrent: 8,
+            queue_wait_ms: 2_000,
+            cache_max_bytes: 16 * 1024 * 1024,
+            cache_ttl_secs: 300,
         };
         Arc::new(Engine::load(&settings).unwrap())
     }

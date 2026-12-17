@@ -56,6 +56,16 @@ pub struct Settings {
     /// scraper that sends it as a bearer token. Without it the route answers
     /// 404; use `METRICS_ADDR` for a private metrics port instead.
     pub metrics_token: Option<String>,
+    /// `TENANT_RATE_LIMIT_PER_MINUTE` (default 3000) and
+    /// `TENANT_RATE_LIMIT_BURST` (default 600): all of a tenant's keys and
+    /// sign-ins together, on top of the per-key limit, so one tenant cannot
+    /// use up a shared gateway. `0` turns it off.
+    pub tenant_rate_per_minute: u32,
+    pub tenant_rate_burst: u32,
+    /// OpenID Connect sign-in (Phase 5). `None` unless `OIDC_ISSUER` is set.
+    pub oidc: Option<crate::oidc::OidcSettings>,
+    /// `UI_ENABLED` (default true): serve the web UI at `/ui/`.
+    pub ui_enabled: bool,
 }
 
 impl Settings {
@@ -87,6 +97,10 @@ impl Settings {
             test_faults: env_flag("CDQ_ENABLE_TEST_FAULTS", false),
             tenancy: Tenancy::from_env()?,
             metrics_token: env_opt("METRICS_TOKEN"),
+            tenant_rate_per_minute: env_parse("TENANT_RATE_LIMIT_PER_MINUTE", 3_000)?,
+            tenant_rate_burst: env_parse("TENANT_RATE_LIMIT_BURST", 600)?,
+            oidc: crate::oidc::OidcSettings::from_env()?,
+            ui_enabled: env_flag("UI_ENABLED", true),
         })
     }
 }

@@ -1,31 +1,118 @@
 //! gRPC handlers. Each request is checked again here, even though the
 //! gateway already checked it, so the service is safe if reached another way.
+//!
+//! Phase 5 adds three things in front of the engine: each caller sees only
+//! its own tenant's data, each tenant may run a bounded number of queries at
+//! once on this copy, and answers are cached by tenant, request and data
+//! version (see [`crate::cache`]).
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use cdq_common::Scope;
 use cdq_common::internal_auth::caller;
+use cdq_common::{AuthContext, Scope};
 use cdq_contracts::query::v1 as pb;
 use chrono::NaiveDate;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
 
+use crate::Settings;
+use crate::cache::{Key, ResultCache};
 use crate::engine::{
     DateRange, Engine, MAX_HOURS, MAX_LIMIT, MAX_OFFSET, MAX_TEXT_LEN, MAX_TEXT_VALUES,
     NumberRange, Query, QueryError, SortField,
 };
 
+/// Per-tenant query slots on this copy of the service.
+struct TenantSlots {
+    per_tenant: usize,
+    wait: Duration,
+    slots: Mutex<HashMap<String, Arc<Semaphore>>>,
+}
+
+/// A query slot, held while the query runs. Keeps the in-flight gauge true.
+struct Slot {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        metrics::gauge!("cdq_query_inflight").decrement(1.0);
+    }
+}
+
+impl TenantSlots {
+    fn new(per_tenant: usize, wait_ms: u64) -> Self {
+        Self {
+            per_tenant: per_tenant.max(1),
+            wait: Duration::from_millis(wait_ms),
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn acquire(&self, tenant: &str) -> Result<Slot, Status> {
+        let semaphore = {
+            let mut slots = self
+                .slots
+                .lock()
+                .map_err(|_| Status::internal("query failed"))?;
+            if slots.len() > 10_000 {
+                // Forget idle tenants; a busy one keeps its semaphore alive
+                // through the permits it holds.
+                slots.retain(|_, s| Arc::strong_count(s) > 1);
+            }
+            slots
+                .entry(tenant.to_string())
+                .or_insert_with(|| Arc::new(Semaphore::new(self.per_tenant)))
+                .clone()
+        };
+        match tokio::time::timeout(self.wait, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                metrics::gauge!("cdq_query_inflight").increment(1.0);
+                Ok(Slot { _permit: permit })
+            }
+            _ => {
+                metrics::counter!("cdq_query_tenant_queue_full_total").increment(1);
+                tracing::warn!(tenant, "tenant has too many queries running");
+                Err(Status::resource_exhausted(
+                    "too many queries are running for this tenant; try again shortly",
+                ))
+            }
+        }
+    }
+}
+
+/// Counts and times one call by method and outcome (`ok`, `cached` or `error`).
+fn observe(method: &'static str, started: Instant, outcome: &'static str) {
+    metrics::counter!("cdq_query_requests_total", "method" => method, "outcome" => outcome)
+        .increment(1);
+    metrics::histogram!("cdq_query_seconds", "method" => method)
+        .record(started.elapsed().as_secs_f64());
+}
+
 pub struct QueryGrpc {
     engine: Option<Arc<Engine>>,
     timeout: Duration,
+    /// The only tenant whose data this copy serves.
+    data_tenant: String,
+    slots: TenantSlots,
+    queries: ResultCache<pb::RunQueryResponse>,
+    sql: ResultCache<pb::RunSqlResponse>,
 }
 
 impl QueryGrpc {
-    pub fn new(engine: Option<Arc<Engine>>, timeout_ms: u64) -> Self {
+    pub fn new(engine: Option<Arc<Engine>>, settings: &Settings) -> Self {
+        let ttl = Duration::from_secs(settings.cache_ttl_secs);
+        // The two kinds of answer share the configured size.
+        let half = settings.cache_max_bytes / 2;
         Self {
             engine,
-            timeout: Duration::from_millis(timeout_ms.max(1)),
+            timeout: Duration::from_millis(settings.timeout_ms.max(1)),
+            data_tenant: settings.data_tenant.clone(),
+            slots: TenantSlots::new(settings.tenant_max_concurrent, settings.queue_wait_ms),
+            queries: ResultCache::new(half, ttl),
+            sql: ResultCache::new(half, ttl),
         }
     }
 
@@ -35,6 +122,16 @@ impl QueryGrpc {
             .as_ref()
             .ok_or_else(|| Status::unavailable("data is not available"))
     }
+
+    /// The engine, for a caller whose tenant owns the data. Any other tenant
+    /// is told there is nothing here, the same answer as for a missing table.
+    #[allow(clippy::result_large_err)]
+    fn engine_for(&self, ctx: &AuthContext) -> Result<&Arc<Engine>, Status> {
+        if ctx.tenant_id != self.data_tenant {
+            return Err(Status::not_found("no data for this tenant"));
+        }
+        self.engine()
+    }
 }
 
 #[tonic::async_trait]
@@ -43,25 +140,51 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         &self,
         request: Request<pb::RunQueryRequest>,
     ) -> Result<Response<pb::RunQueryResponse>, Status> {
-        caller(&request)?.require(Scope::Read)?;
-        let engine = self.engine()?;
+        let started = Instant::now();
+        let ctx = caller(&request)?;
+        ctx.require(Scope::Read)?;
+        let engine = self.engine_for(&ctx)?.clone();
         let query = to_query(request.into_inner())?;
-        let (rows, total) = engine.run(query, self.timeout).await.map_err(status)?;
+        // The checked query, not the raw request, so two spellings of the
+        // same query share an entry.
+        let key = Key::new(&[
+            b"query",
+            ctx.tenant_id.as_bytes(),
+            engine.version().as_bytes(),
+            format!("{query:?}").as_bytes(),
+        ]);
+        if let Some(hit) = self.queries.get(&key) {
+            observe("run_query", started, "cached");
+            return Ok(Response::new(hit));
+        }
+        let _slot = self.slots.acquire(&ctx.tenant_id).await?;
+        let (rows, total) = match engine.run(query, self.timeout).await {
+            Ok(answer) => answer,
+            Err(e) => {
+                observe("run_query", started, "error");
+                return Err(status(e));
+            }
+        };
         let rows_json =
             serde_json::to_vec(&rows).map_err(|_| Status::internal("could not encode rows"))?;
         tracing::info!(total, returned = rows.len(), "query served");
-        Ok(Response::new(pb::RunQueryResponse {
+        let response = pb::RunQueryResponse {
             rows_json,
             total_matches: total,
-        }))
+        };
+        self.queries
+            .put(key, response.clone(), response.rows_json.len() + 64);
+        observe("run_query", started, "ok");
+        Ok(Response::new(response))
     }
 
     async fn describe_table(
         &self,
         request: Request<pb::DescribeTableRequest>,
     ) -> Result<Response<pb::DescribeTableResponse>, Status> {
-        caller(&request)?.require(Scope::Read)?;
-        let engine = self.engine()?.clone();
+        let ctx = caller(&request)?;
+        ctx.require(Scope::Read)?;
+        let engine = self.engine_for(&ctx)?.clone();
         let d = tokio::task::spawn_blocking(move || engine.describe())
             .await
             .map_err(|_| Status::internal("describe failed"))?
@@ -92,7 +215,7 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         let ctx = caller(&request)?;
         ctx.require(Scope::Read)?;
         let admin = ctx.has(Scope::Admin);
-        let engine = self.engine()?.clone();
+        let engine = self.engine_for(&ctx)?.clone();
         let (tables, max_rows) = tokio::task::spawn_blocking(move || engine.describe_sql(admin))
             .await
             .map_err(|_| Status::internal("describe failed"))?
@@ -129,10 +252,11 @@ impl pb::query_service_server::QueryService for QueryGrpc {
         &self,
         request: Request<pb::RunSqlRequest>,
     ) -> Result<Response<pb::RunSqlResponse>, Status> {
+        let started = Instant::now();
         let ctx = caller(&request)?;
         ctx.require(Scope::Read)?;
         let admin = ctx.has(Scope::Admin);
-        let engine = self.engine()?;
+        let engine = self.engine_for(&ctx)?.clone();
         let r = request.into_inner();
         if r.limit == 0 || r.limit > MAX_LIMIT {
             return Err(Status::invalid_argument(format!(
@@ -144,10 +268,33 @@ impl pb::query_service_server::QueryService for QueryGrpc {
                 "offset must be at most {MAX_OFFSET}"
             )));
         }
-        let answer = engine
+        // Masking depends on the admin scope, so it is part of the key. The
+        // SQL is keyed as sent; the guard checks it again on a miss, and a
+        // refused statement is never cached.
+        let key = Key::new(&[
+            b"sql",
+            ctx.tenant_id.as_bytes(),
+            engine.version().as_bytes(),
+            if admin { b"admin" } else { b"masked" },
+            &r.limit.to_le_bytes(),
+            &r.offset.to_le_bytes(),
+            r.sql.as_bytes(),
+        ]);
+        if let Some(hit) = self.sql.get(&key) {
+            observe("run_sql", started, "cached");
+            return Ok(Response::new(hit));
+        }
+        let _slot = self.slots.acquire(&ctx.tenant_id).await?;
+        let answer = match engine
             .run_sql(&r.sql, admin, r.limit, r.offset, self.timeout)
             .await
-            .map_err(status)?;
+        {
+            Ok(answer) => answer,
+            Err(e) => {
+                observe("run_sql", started, "error");
+                return Err(status(e));
+            }
+        };
         let rows_json = serde_json::to_vec(&answer.rows)
             .map_err(|_| Status::internal("could not encode rows"))?;
         tracing::info!(
@@ -156,7 +303,7 @@ impl pb::query_service_server::QueryService for QueryGrpc {
             masked = !answer.masked.is_empty(),
             "checked SQL served"
         );
-        Ok(Response::new(pb::RunSqlResponse {
+        let response = pb::RunSqlResponse {
             sql: answer.sql,
             columns: answer.columns,
             rows_json,
@@ -164,7 +311,11 @@ impl pb::query_service_server::QueryService for QueryGrpc {
             capped: answer.capped,
             masked_columns: answer.masked,
             tables: answer.tables,
-        }))
+        };
+        let bytes = response.rows_json.len() + response.sql.len() + 256;
+        self.sql.put(key, response.clone(), bytes);
+        observe("run_sql", started, "ok");
+        Ok(Response::new(response))
     }
 
     async fn status(

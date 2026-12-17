@@ -7,6 +7,7 @@
 //! Only the gateway calls this service. Every call must carry a signed
 //! internal token for the `query` audience.
 
+mod cache;
 mod engine;
 mod grpc;
 
@@ -42,6 +43,22 @@ pub struct Settings {
     /// `QUERY_SQL_MAX_ROWS`, the most rows one checked SELECT may return,
     /// default 1000.
     pub sql_max_rows: u64,
+    /// `QUERY_DATA_TENANT`, the tenant the data file belongs to, default
+    /// `DEFAULT_TENANT`. Every other tenant sees no data here: a caller's
+    /// tenant comes from its signed token, never from the request.
+    pub data_tenant: String,
+    /// `QUERY_TENANT_MAX_CONCURRENT`, how many queries one tenant may run at
+    /// once on this copy, default 8, so one busy tenant cannot take every
+    /// DuckDB thread from the others.
+    pub tenant_max_concurrent: usize,
+    /// `QUERY_QUEUE_WAIT_MS`, how long a query waits for one of its tenant's
+    /// slots before it is refused as too many requests, default 2000.
+    pub queue_wait_ms: u64,
+    /// `QUERY_CACHE_MAX_MB` (default 64) and `QUERY_CACHE_TTL_SECS` (default
+    /// 300): the result cache's size and how long an entry is kept. A zero
+    /// turns the cache off.
+    pub cache_max_bytes: usize,
+    pub cache_ttl_secs: u64,
 }
 
 impl Settings {
@@ -62,6 +79,15 @@ impl Settings {
                 .map(String::from)
                 .collect(),
             sql_max_rows: env_parse("QUERY_SQL_MAX_ROWS", 1_000)?,
+            data_tenant: env_or(
+                "QUERY_DATA_TENANT",
+                &cdq_common::tenancy::Tenancy::from_env()?.default_tenant,
+            ),
+            tenant_max_concurrent: env_parse("QUERY_TENANT_MAX_CONCURRENT", 8)?,
+            queue_wait_ms: env_parse("QUERY_QUEUE_WAIT_MS", 2_000)?,
+            cache_max_bytes: env_parse::<usize>("QUERY_CACHE_MAX_MB", 64)?
+                .saturating_mul(1024 * 1024),
+            cache_ttl_secs: env_parse("QUERY_CACHE_TTL_SECS", 300)?,
         })
     }
 }
@@ -93,7 +119,11 @@ pub async fn serve(
             None
         }
     };
-    let service = grpc::QueryGrpc::new(engine, settings.timeout_ms);
+    anyhow::ensure!(
+        cdq_common::tenancy::is_valid_tenant_id(&settings.data_tenant),
+        "QUERY_DATA_TENANT must be 1 to 63 lower-case letters, digits or dashes"
+    );
+    let service = grpc::QueryGrpc::new(engine, &settings);
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     tonic::transport::Server::builder()
         .trace_fn(cdq_common::telemetry::grpc_span)
