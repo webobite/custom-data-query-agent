@@ -238,7 +238,10 @@ jobs:
   image:
     name: Container (build and smoke test)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # One uncached release build of the all-in-one binary, compiling DuckDB
+    # from C++ source. With Phases 3 and 4 in it, it took 35.5 minutes on the
+    # Phase 4 branch and passed 30 on Phase 5's first run.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
