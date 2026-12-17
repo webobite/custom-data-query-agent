@@ -1,0 +1,51 @@
+syntax = "proto3";
+
+// The ask service: answers a plain-English question with SQL.
+// It builds a prompt from the tables the caller may read, asks a model for
+// one SELECT, checks it with the SQL guard and hands it to the query
+// service, which checks it again before it runs. Only the gateway calls it,
+// with a signed internal token that names the tenant and the caller.
+//
+// A refused question fails with FAILED_PRECONDITION. Its status details
+// carry an AskRefusal (encoded protobuf), so the gateway can audit why
+// without parsing the message.
+package cdq.ask.v1;
+
+service AskService {
+  rpc Ask(AskRequest) returns (AskResponse);
+}
+
+message AskRequest {
+  // The question, 1 to 500 characters. Exactly one of question and sql.
+  optional string question = 1;
+  // SQL from an earlier answer, to fetch another page without asking the
+  // model again. It is checked exactly as model-written SQL is.
+  optional string sql = 2;
+  // The page to return: 1 to 100 rows, from offset.
+  uint32 limit = 3;
+  uint32 offset = 4;
+}
+
+message AskResponse {
+  // The SQL that ran (rebuilt by the guard, with its row cap).
+  string sql = 1;
+  repeated string columns = 2;
+  // The page of rows as a JSON array of objects.
+  bytes rows_json = 3;
+  uint64 total_rows = 4;
+  bool capped = 5;
+  repeated string masked_columns = 6;
+  repeated string tables = 7;
+  // The model that wrote the SQL ("provider/model"); empty for sql requests.
+  string model = 8;
+}
+
+// Why a question was refused. Sent in the status details.
+message AskRefusal {
+  // A stable code: a guard reason (for example "not_select", "table",
+  // "function") or "no_sql" when the model gave no SQL.
+  string reason = 1;
+  // The SQL the model wrote, cut to 4000 characters, for the audit log.
+  string sql = 2;
+  string model = 3;
+}

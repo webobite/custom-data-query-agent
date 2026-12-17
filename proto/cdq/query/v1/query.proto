@@ -13,6 +13,15 @@ service QueryService {
   rpc DescribeTable(DescribeTableRequest) returns (DescribeTableResponse);
   // Whether data is loaded, and how many rows. Used by /health and /ready.
   rpc Status(StatusRequest) returns (StatusResponse);
+  // The tables, columns and value hints a question may use, as this caller
+  // sees them. Personal columns are marked, and masked for callers without
+  // the admin scope. Used by the ask service to build its prompt.
+  rpc DescribeSqlTables(DescribeSqlTablesRequest) returns (DescribeSqlTablesResponse);
+  // Run one model-written SELECT. The query service checks it with the SQL
+  // guard itself, whatever the caller checked, points it at the caller's
+  // view of each table (masked unless the caller has admin), and runs it
+  // read-only with a time limit inside a transaction that is rolled back.
+  rpc RunSql(RunSqlRequest) returns (RunSqlResponse);
 }
 
 enum SortField {
@@ -108,4 +117,57 @@ message StatusRequest {}
 message StatusResponse {
   bool ready = 1;
   uint64 records = 2;
+}
+
+message DescribeSqlTablesRequest {}
+
+message SqlColumn {
+  string name = 1;
+  // The DuckDB type, for example VARCHAR, BIGINT, DOUBLE, DATE.
+  string type = 2;
+  // Tagged as personal data.
+  bool personal = 3;
+  // Personal and masked for this caller: every value reads as "[masked]"
+  // (text) or null (other types).
+  bool masked = 4;
+}
+
+message SqlTable {
+  string name = 1;
+  repeated SqlColumn columns = 2;
+  // A few distinct values of short text columns that are not personal, so a
+  // model can match the user's words to real values.
+  map<string, StringList> value_hints = 3;
+  uint64 records = 4;
+}
+
+message DescribeSqlTablesResponse {
+  repeated SqlTable tables = 1;
+  // The most rows one SELECT may return; a LIMIT above it is lowered.
+  uint64 max_rows = 2;
+}
+
+message RunSqlRequest {
+  // One SELECT, at most 4000 characters.
+  string sql = 1;
+  // The page of the result to return: 1 to 100 rows, from offset.
+  uint32 limit = 2;
+  uint32 offset = 3;
+}
+
+message RunSqlResponse {
+  // The SQL that ran, rebuilt by the guard with its row cap, before tables
+  // were pointed at the caller's view.
+  string sql = 1;
+  repeated string columns = 2;
+  // The page of rows as a JSON array of objects.
+  bytes rows_json = 3;
+  // Rows the SELECT returned in all (at most max_rows).
+  uint64 total_rows = 4;
+  // The row cap cut the result short.
+  bool capped = 5;
+  // Columns read through a mask for this caller.
+  repeated string masked_columns = 6;
+  // The tables the SELECT read.
+  repeated string tables = 7;
 }

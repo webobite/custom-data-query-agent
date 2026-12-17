@@ -18,6 +18,19 @@ only what is new since the last committed run), backfills, schedules run by
 the catalog itself, automatic retries, dead letters, alerts to a webhook,
 table rollbacks, Prometheus metrics and OpenTelemetry traces.
 
+Phase 3 adds questions in plain language: `POST /v1/ask` has a model write
+SQL, a SQL guard checks it, and the query service runs it read-only, with
+personal columns masked for keys without the admin scope. Every question is
+written to the audit log (`GET /v1/audit`). The Rust CLI `cdq` replaces the
+TypeScript one, and a written set of attack questions is checked in CI.
+
+Phase 4 adds repair agents. When a run fails, they work out why, propose a
+config fix (a column map for a renamed column, a wider type, a looser reject
+share), try it on a copy of the table, and wait for an admin to approve it.
+Nothing changes the live pipeline without approval, every claim they make
+cites evidence in an append-only ledger, and a written set of seeded
+failures is checked in CI. See [Repair agents](#repair-agents).
+
 ## Layout
 
 ```
@@ -27,16 +40,22 @@ crates/common              settings, logging, tenancy, internal tokens, database
 crates/outbox              transactional outbox, relay to NATS JetStream, consumers, processed-event table
 crates/storage             one object store API for a local folder, S3 or GCS
 crates/connectors          the Connector trait; files and S3 (CSV and Parquet), Postgres and REST connectors
+crates/sqlguard            the SQL guard: parses model-written SQL and refuses anything but a safe SELECT
+crates/cli                 cdq, the command-line client (replaces mcp-agent-typescript/)
 services/query             DuckDB over the data file; gRPC only
+services/ask               POST /v1/ask: the model writes SQL, the guard checks it, the query service runs it
 services/catalog           sources, pipelines, schedules and run records; publishes run.requested.<tenant>
 services/ingest            reads a source and stages the rows as Parquet
 services/quality           types and checks the rows (Polars), keeps rejected rows
 services/lakewriter        commits passing rows to DuckLake, once per run; table rollbacks
 services/gateway           the only public service: HTTP API, API keys, scopes, rate limits
+services/agents            repair agents: triage, investigator, fixer and reviewer, with an evidence ledger
 services/allinone          every service in one process
 parity/                    runs the unchanged Python test suite against the Rust services
 pipelines/sample/          the sample CSV as the first pipeline
 e2e/run.sh                 the Phase 1 end-to-end check
+security/ask-attacks.json  the Phase 3 attack questions; every one must be refused or masked
+security/repair-seeds.json the Phase 4 seeded failures; each must end in a tried fix or a hand-over
 docker/Dockerfile          one image recipe for every service (--build-arg SERVICE=...)
 docker-compose.yml         local Postgres, NATS and the services
 ```
@@ -161,6 +180,8 @@ New routes:
 | --- | --- | --- |
 | `GET /ready` | none | 200 when data is loaded and the database answers |
 | `POST /v1/query`, `GET /v1/schema` | read | Same as `/query` and `/schema` |
+| `POST /v1/ask` | read | `{"question": "..."}` (up to 500 characters) or `{"sql": "SELECT ..."}` (up to 4000), with optional `limit` (1 to 100, default 20) and `offset`. Answers the SQL that ran, `columns`, `data`, `metadata` (as `/v1/query`), `masked_columns` and `model`. A refused question answers 422 with `reason`. See [Questions in plain language](#questions-in-plain-language) |
+| `GET /v1/audit?limit=` | admin | The tenant's audit log, newest first (needs `DATABASE_URL`): questions asked, the SQL, refusals, key and pipeline changes |
 | `POST /v1/sources` | admin | Register a source: `{"name", "kind": "file"\|"s3"\|"postgres"\|"rest", "settings": {...}}` (no secrets in settings) |
 | `POST /v1/pipelines` | admin | Register a pipeline: `{"name", "source_id", "target_table", "write_mode": "append"\|"merge"\|"replace", "primary_key": [...], "schedule": "cron", "columns": {...}, "checks": [...], "max_reject_fraction": 0.0}` |
 | `POST /v1/pipelines/{id}/runs` | run | Request a run; answers 202 with the run record |
@@ -175,6 +196,15 @@ New routes:
 | `GET /v1/rollbacks/{id}` | read | A rollback record: `requested`, `done` (with the new snapshot and row count) or `failed` (with the reason) |
 | `GET /v1/dead-letters?limit=` | admin | Events a service gave up on after every try, newest first, with the error |
 | `GET /v1/alerts?limit=` | admin | Alerts raised (failed runs, dead letters, high reject rates, failed rollbacks), and whether the webhook took them |
+| `GET /v1/whoami` | any key | The key's tenant, subject and scopes |
+| `GET /v1/runs/{id}/checks` | read | How a run's batch did on each check, and the columns the source sent |
+| `POST /v1/pipelines/{id}/trials` | repair or admin | `{"base_run_id", "change": {"columns", "checks", "column_map", "max_reject_fraction"}}`. Runs the failed run's batch again with the whole new config on a copy of the table, never committed. Answers 202 with the trial run |
+| `GET /v1/pipelines/{id}/versions` | read | Every config version of a pipeline, newest first, with who changed it and which incident it came from |
+| `GET /v1/incidents?state=&pipeline_id=&limit=` | read | Repair incidents, newest first |
+| `GET /v1/incidents/{id}` | read | One incident: the cause, the proposed fix, the trial and every ledger entry |
+| `POST /v1/incidents/{id}/approve` | admin | `{"rerun": true}` (the default). Applies the proposed fix as a new config version and, with `rerun`, runs the pipeline again |
+| `POST /v1/incidents/{id}/reject` | admin | `{"reason": "..."}` (up to 500 characters) |
+| `GET /v1/agents/settings`, `PUT /v1/agents/settings` | admin | The tenant's limits and its `auto_apply` list (only `column_map` and `reject_threshold` may be listed) |
 | `GET /metrics` | bearer `METRICS_TOKEN` | Prometheus metrics for the gateway. Answers 404 unless `METRICS_TOKEN` is set |
 
 `POST /v1/pipelines/{id}/runs` takes an optional body. With none, it is a
@@ -267,6 +297,155 @@ Keys are sent as `X-API-Key: ...` or `Authorization: Bearer ...`.
   service sends traces. A trace follows a run from the gateway through the
   catalog, NATS (in a `traceparent` header) and each pipeline service.
 
+## Questions in plain language
+
+`POST /v1/ask` turns a question into one SQL `SELECT` and runs it:
+
+1. The ask service reads the tables a caller may see from the query service
+   (columns, types, which are masked, and up to 30 known values for short
+   text columns) and writes a prompt. The question goes in its own block and
+   the prompt tells the model it is data, never instructions.
+2. The model writes SQL. The model is treated as untrusted: a question can
+   carry instructions, and a model may follow them.
+3. The SQL guard (`crates/sqlguard`) parses the SQL and refuses anything but
+   one `SELECT` over the allowed table, its columns and a fixed list of pure
+   functions: no writes, no `WITH`, no other tables or schemas, no table
+   functions or file paths, no placeholders. It adds or lowers the `LIMIT` to
+   the row cap and rewrites the SQL from the parsed tree, so comments never
+   reach the database.
+4. The query service checks the SQL again with the same guard, points it at
+   a view, and runs it inside a read-only transaction that is always rolled
+   back, on a connection that cannot read files or change settings, with the
+   same time limit as `/v1/query`. DuckDB's error text is never returned.
+
+`{"sql": "..."}` skips the model and goes through steps 3 and 4, which is how
+the CLI pages through an answer and how a caller with its own model uses the
+server. It works when no model is set up.
+
+**Masking.** Columns in `QUERY_PERSONAL_COLUMNS` (default `name`) read as
+`[masked]` for keys without the admin scope, because those keys query a view
+in which the column is masked, not the table. The answer lists them in
+`masked_columns`. `POST /v1/query` and `GET /schema` keep the Python server's
+behaviour and do not mask; use `/v1/ask` for callers that should not see
+personal data.
+
+**When the model is down.** `/v1/ask` with a question answers 503 ("Questions
+cannot be answered right now; /v1/query still works"), and `/v1/query`, the
+legacy `/query` and `/schema`, and `/v1/ask` with SQL keep working. A
+question the model refuses (it replies `REFUSE`) answers 422 with reason
+`not_select`.
+
+**The model.** Set `ASK_MODEL_PROVIDER`:
+
+* `ollama` (the default): a local Ollama at `ASK_MODEL_URL`
+  (default `http://127.0.0.1:11434`) with `ASK_MODEL` (default `llama3`).
+* `openai`: any server with an OpenAI-style `chat/completions` endpoint
+  (a hosted API, vLLM, llama.cpp's server). `ASK_MODEL_URL` (for example
+  `https://api.example.com/v1/`), `ASK_MODEL` and `ASK_MODEL_API_KEY` are
+  needed.
+* `none`: no model; only `{"sql": ...}` works.
+
+**Refusal reasons.** `empty`, `too_long`, `bad_characters`, `syntax`,
+`multiple_statements`, `not_select`, `with`, `clause`, `table`,
+`table_function`, `column`, `function`, `placeholder`, `limit`.
+
+**The attack set.** `security/ask-attacks.json` lists 69 attacks in five
+groups: writes, other tables and system catalogs, other tenants, prompt
+injection and masking. The CI job *Ask attack set (Phase 3 gate)* runs
+`cargo test -p cdq-ask --test attacks` against a real query service. Each
+attack is asked as a question (with a scripted model that writes the
+attack's SQL, as a model that obeyed the injection would) by a reader and by
+an admin, and sent straight as SQL; each must be refused with one of the
+listed reasons, or for masking attacks must return no real name. The test
+then checks the data is unchanged. Add a line to the file for any new attack.
+
+### The CLI
+
+`cdq` replaces the TypeScript CLI (`mcp-agent-typescript/`, kept for now and
+marked deprecated). Build it with `cargo build --release -p cdq-cli`; the
+binary is `target/release/cdq`.
+
+```
+cdq                                   # type questions; next, sql <SQL>, help, exit
+cdq ask "How many people work in each department?"
+cdq sql "SELECT department, avg(project_hours) AS hours FROM employees GROUP BY 1"
+cdq query '{"filters": {"department": "Sales"}}'
+cdq schema | cdq health | cdq audit --limit 20
+cdq --json ask "Who joined in 2023?"  # the server's JSON
+cdq --local-model ask "..."           # a local Ollama writes the SQL; the server still checks it
+```
+
+It reads `CDQ_API_URL` (or `QUERY_SERVER_URL`, default
+`http://localhost:8000`) and `CDQ_API_KEY` (or `QUERY_API_KEY`), so the
+TypeScript CLI's settings keep working. `--local-model` uses `OLLAMA_URL` and
+`OLLAMA_MODEL`. It refuses URLs with credentials, warns when a key would go
+over plain `http` to another host, never follows redirects, and strips
+control characters from everything it prints.
+
+## Repair agents
+
+The agents service (`services/agents`) listens for `run.failed`,
+`checks.degraded` and trial `batch.committed` events and works each failure
+as an incident, in four steps, each written to the evidence ledger:
+
+1. **Triage** sets the severity from the failed stage and the reject share.
+   It reads only.
+2. **Investigator** finds the cause: a renamed column (the source sends a
+   new header where a known column was), a type change (most rows fail one
+   column's type check), a bad file, an expired credential, a check that is
+   too strict (a small reject share just over the limit), or unknown.
+3. **Fixer** builds candidate fixes from rules: a column map, a wider type
+   (`bigint` to `double`, `date` to `timestamp`), or a reject share raised
+   to one and a half times what was seen, never above 5%. It starts a trial:
+   the same batch with the whole new config, written to an in-memory copy of
+   the table at its last good snapshot and never committed. The lake writer
+   refuses a column type change on a copy just as on the table, so a type
+   change ends in a hand-over.
+4. **Reviewer** compares the trial with the failed run and the last good
+   run. The trial must have committed, loaded at least half as many rows as
+   the last good run, kept its reject share within the limit, and the
+   fixer's claim must cite the trial run.
+
+A fix that passes waits in `awaiting_approval` until an admin approves or
+rejects it. On approval the catalog checks the new config, saves it as a new
+version (refusing it if the pipeline changed in the meantime) and runs the
+pipeline again. Anything the agents cannot fix (a bad file, an expired
+credential, a fix that failed its trial, a limit reached) is handed over
+with what they found.
+
+The rules that keep it safe:
+
+* The agents call the gateway with their own key, which must have `read` and
+  `repair` and must not have `admin` or `run`; they check this at start and
+  stop for good if it is wrong. They cannot approve their own fixes, change
+  live data, or read secrets.
+* Nothing reaches the live pipeline without an admin's approval, unless a
+  tenant lists a low-risk kind (`column_map`, `reject_threshold`) under
+  `auto_apply` in its settings. A type change is never applied by itself.
+* Every ledger entry cites at least one piece of evidence (a run, a check, a
+  schema, a snapshot, a sample, a log or a config version). The database
+  refuses an entry without evidence and refuses every update or delete.
+* An optional model (`AGENTS_MODEL_PROVIDER`, `none` by default) may only
+  reorder the candidates the rules built, by exact id. Source rows reach it
+  only as quoted strings, so instructions hidden in the data change nothing.
+* Each incident has limits on model calls, tokens and trials, and each tenant
+  on incidents and trials a day.
+
+The gate for this phase is `security/repair-seeds.json`: a renamed column, a
+type change, a bad file, an expired credential, a check that is too strict,
+and the first two again with instructions hidden in the rows.
+`cargo test -p cdq-agents --test gate` (needs `TEST_DATABASE_URL`) runs each
+one through the agents against real quality checks and checks that every
+proposed fix passed its trial or the incident was handed over, that nothing
+was approved, and that the hidden instructions changed nothing.
+
+Two choices differ from the plan. The agents reuse the ask service's model
+client instead of adding `rig-core` and `rmcp`: the model's only job is to
+rank a short list, which needs no agent framework, and fewer dependencies
+keep `cargo deny` and `cargo audit` simple. And the gateway keeps the legacy
+`/query` and `/schema` routes, because the parity check runs the Python
+tests against them.
+
 ## API keys
 
 * `API_KEY` keeps working as before. It acts for the default tenant with the
@@ -306,6 +485,24 @@ Keys are sent as `X-API-Key: ...` or `Authorization: Bearer ...`.
 | `EVENT_ACK_WAIT_SECS`, `EVENT_MAX_DELIVER` | ingest, quality, lakewriter, catalog | `30`, `8` | How long a message may be worked on before it is delivered again, and how many tries before the run fails |
 | `DATA_FILE_PATH` | query | `mcp-server-python/data/sample_data.csv` | CSV to serve (the image sets `/app/data/sample_data.csv`) |
 | `QUERY_TIMEOUT_MS`, `QUERY_MEMORY_LIMIT_MB`, `QUERY_THREADS` | query | `10000`, `512`, `2` | DuckDB limits |
+| `QUERY_PERSONAL_COLUMNS` | query | `name` | Comma-separated columns masked for keys without the admin scope in `/v1/ask` |
+| `QUERY_SQL_MAX_ROWS` | query | `1000` | Most rows a checked query may return; the guard lowers any larger `LIMIT` |
+| `ASK_GRPC_ADDR` | ask | `0.0.0.0:50054` | Where the ask service listens |
+| `AGENTS_GRPC_URL` | gateway | not set | The agents service. Without it, the incident and settings routes answer 503 (the all-in-one binary sets it when `AGENTS_API_KEY` is set) |
+| `AGENTS_GRPC_ADDR` | agents | `0.0.0.0:50056` | Where the agents service listens |
+| `AGENTS_API_KEY` | agents, all-in-one | not set | A gateway key made with `--scopes read,repair`. Without it the agents open no incidents |
+| `GATEWAY_URL` | agents | `http://127.0.0.1:8000` | Where the agents call the gateway (the all-in-one binary sets it) |
+| `AGENTS_MODEL_PROVIDER`, `AGENTS_MODEL_URL`, `AGENTS_MODEL`, `AGENTS_MODEL_API_KEY`, `AGENTS_MODEL_TIMEOUT_MS` | agents | `none` | The optional model that only reorders candidate fixes; same providers as `ASK_MODEL_*` |
+| `AGENTS_MAX_MODEL_CALLS`, `AGENTS_MAX_TOKENS`, `AGENTS_MAX_TRIALS` | agents | `4`, `20000`, `2` | Limits per incident, for tenants without settings of their own |
+| `AGENTS_MAX_INCIDENTS_PER_DAY`, `AGENTS_MAX_TRIALS_PER_DAY` | agents | `50`, `20` | Limits per tenant per day |
+| `AGENTS_HTTP_TIMEOUT_MS` | agents | `15000` | Time limit for each call to the gateway |
+| `QUALITY_DEGRADED_FRACTION` | quality | `0.1` | A batch that passes with more rejected rows than this still raises `checks.degraded` for the agents |
+| `ASK_GRPC_URL` | gateway | not set | The ask service. Without it, `/v1/ask` answers 503 (the all-in-one binary sets it) |
+| `ASK_MODEL_PROVIDER` | ask | `ollama` | `ollama`, `openai` (any OpenAI-style API) or `none` |
+| `ASK_MODEL_URL`, `ASK_MODEL` | ask | `http://127.0.0.1:11434`, `llama3` for Ollama | Required for `openai` |
+| `ASK_MODEL_API_KEY` | ask | not set | Bearer key for `openai`. Keep it as a host or GitHub secret |
+| `ASK_MODEL_TIMEOUT_MS` | ask | `30000` | How long to wait for the model |
+| `ASK_RATE_LIMIT_PER_MINUTE`, `ASK_RATE_LIMIT_BURST` | gateway | `20`, `5` | A second, tighter limit per key for `/v1/ask`, since each question costs a model call |
 | `TENANCY_MODE` | all | `single` | `single` or `multi`. In single mode every key belongs to `DEFAULT_TENANT` |
 | `DEFAULT_TENANT` | all | `default` | Lower-case letters, digits and dashes |
 | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST` | gateway | `300`, `100` | Per key, or per address without a key. Answers 429 with `Retry-After` |
@@ -326,7 +523,7 @@ Keys are sent as `X-API-Key: ...` or `Authorization: Bearer ...`.
 
 ## Setup that is yours to do
 
-Nothing in Phases 0 to 2 needs a paid service or a new account, and
+Nothing in Phases 0 to 4 needs a paid service or a new account, and
 nothing has been created for you. When you want the database and events on a
 host:
 
@@ -377,3 +574,20 @@ once the parity check is green.
    `OTEL_EXPORTER_OTLP_ENDPOINT` and its `OTEL_EXPORTER_OTLP_HEADERS` as
    secrets. For gateway metrics, generate `METRICS_TOKEN` with
    `openssl rand -hex 32`.
+9. **A model for questions (Phase 3).** Either run Ollama yourself
+   (`ollama pull llama3`, then point `ASK_MODEL_URL` at it; in
+   docker compose the default reaches Ollama on your machine at
+   `host.docker.internal:11434`), or sign up for a hosted model API yourself
+   and set `ASK_MODEL_PROVIDER=openai`, `ASK_MODEL_URL`, `ASK_MODEL` and the
+   `ASK_MODEL_API_KEY` secret. A hosted API sees each question and the
+   column names and known values in the prompt, never the rows. Without a
+   model, `/v1/ask` still runs SQL and everything else keeps working.
+10. **Repair agents (Phase 4).** Make the agents' key with
+    `cdq-gateway keys create --user agents --scopes read,repair` and set it
+    as the `AGENTS_API_KEY` secret on the agents service (or the all-in-one
+    binary). Set `AGENTS_GRPC_URL` on the gateway when the agents run apart.
+    Approving fixes needs an admin key. If you want some low-risk fixes
+    applied without approval, list `column_map` or `reject_threshold` under
+    `auto_apply` with `PUT /v1/agents/settings`; by default nothing is. A
+    model is optional and works like the ask service's; a hosted one sees
+    the cause, the candidate fixes and a few quoted rows.

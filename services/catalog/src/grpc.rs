@@ -163,6 +163,12 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             .map_err(|_| Status::internal("could not store columns"))?;
         let checks_value = serde_json::to_value(&contract.checks)
             .map_err(|_| Status::internal("could not store checks"))?;
+        let column_map = cdq_common::pipeline::parse_column_map(
+            r.column_map_json.as_deref().unwrap_or_default(),
+        )
+        .map_err(Status::invalid_argument)?;
+        let column_map_value = serde_json::to_value(&column_map)
+            .map_err(|_| Status::internal("could not store the column map"))?;
 
         let mut tx = self.pool.begin().await.map_err(db_error)?;
         let source_kind: String =
@@ -182,8 +188,8 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO pipelines (id, tenant_id, name, source_id, target_table, write_mode, \
              primary_key, cursor_column, schedule, columns, checks, max_reject_fraction, \
-             max_retries, retry_delay_secs) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+             max_retries, retry_delay_secs, column_map) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
              RETURNING {PIPELINE_COLUMNS}"
         )))
         .bind(id)
@@ -200,10 +206,28 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
         .bind(max_reject_fraction)
         .bind(max_retries)
         .bind(retry_delay_secs)
+        .bind(&column_map_value)
         .fetch_one(&mut *tx)
         .await
         .map_err(db_error)?;
         let pipeline = pipeline_from_row(&row, None).map_err(db_error)?;
+        crate::repairs::record_version(
+            &mut tx,
+            &who.tenant_id,
+            id,
+            1,
+            &serde_json::json!({
+                "columns": columns_value,
+                "checks": checks_value,
+                "max_reject_fraction": max_reject_fraction,
+                "column_map": column_map_value,
+            }),
+            &who.subject,
+            "created",
+            None,
+        )
+        .await
+        .map_err(db_error)?;
         tx.commit().await.map_err(db_error)?;
         Ok(Response::new(pipeline))
     }
@@ -617,6 +641,54 @@ impl pb::catalog_service_server::CatalogService for CatalogGrpc {
             });
         }
         Ok(Response::new(pb::ListAlertsResponse { alerts }))
+    }
+
+    async fn request_trial(
+        &self,
+        request: Request<pb::RequestTrialRequest>,
+    ) -> Result<Response<pb::Run>, Status> {
+        let who = caller(&request)?;
+        // The repair agents' own scope; an admin may start one too.
+        if !(who.has(Scope::Repair) || who.has(Scope::Admin)) {
+            return Err(Status::permission_denied("missing scope"));
+        }
+        let trace_id = trace_of(&request);
+        let r = request.into_inner();
+        let pipeline_id = parse_id("pipeline_id", &r.pipeline_id)?;
+        let base_run_id = parse_id("base_run_id", &r.base_run_id)?;
+        let change = r
+            .change
+            .ok_or_else(|| Status::invalid_argument("change is required"))?;
+        let requested_by = format!(
+            "trial ({})",
+            requested_by(&r.requested_by, &who.subject)
+                .chars()
+                .take(180)
+                .collect::<String>()
+        );
+        let run = crate::repairs::request_trial(
+            &self.pool,
+            &who.tenant_id,
+            &requested_by,
+            trace_id.as_deref(),
+            pipeline_id,
+            base_run_id,
+            &change,
+        )
+        .await?;
+        Ok(Response::new(run))
+    }
+
+    async fn list_pipeline_versions(
+        &self,
+        request: Request<pb::ListPipelineVersionsRequest>,
+    ) -> Result<Response<pb::ListPipelineVersionsResponse>, Status> {
+        let who = caller(&request)?;
+        who.require(Scope::Read)?;
+        let pipeline_id = parse_id("pipeline_id", &request.get_ref().pipeline_id)?;
+        let versions =
+            crate::repairs::list_versions(&self.pool, &who.tenant_id, pipeline_id).await?;
+        Ok(Response::new(pb::ListPipelineVersionsResponse { versions }))
     }
 }
 

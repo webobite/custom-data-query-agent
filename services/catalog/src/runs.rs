@@ -24,22 +24,57 @@ pub const MAX_CURSOR_LEN: usize = 200;
 /// The run columns [`run_from_row`] reads.
 pub const RUN_COLUMNS: &str = "id, pipeline_id, status, requested_by, requested_at, finished_at, \
      rows_read, rows_loaded, rows_rejected, error, snapshot_id, kind, retry_of, attempt, \
-     failed_stage, cursor_start, cursor_end, backfill_from, backfill_to, retry_at";
+     failed_stage, cursor_start, cursor_end, backfill_from, backfill_to, retry_at, \
+     pipeline_version, trial_base_snapshot, table_rows";
 
 /// The pipeline columns [`pipeline_from_row`] reads.
 pub const PIPELINE_COLUMNS: &str = "id, name, source_id, target_table, write_mode, primary_key, \
      cursor_column, schedule, version, created_at, columns, checks, max_reject_fraction, \
-     max_retries, retry_delay_secs, cursor_value";
+     max_retries, retry_delay_secs, cursor_value, column_map";
+
+/// A pipeline config as a fix proposes it (Phase 4), already validated.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfigChange {
+    pub columns: serde_json::Value,
+    pub checks: serde_json::Value,
+    pub max_reject_fraction: f64,
+    pub column_map: serde_json::Value,
+}
+
+impl ConfigChange {
+    /// The change as stored in `runs.config_override` and
+    /// `pipeline_versions.config`.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "columns": self.columns,
+            "checks": self.checks,
+            "max_reject_fraction": self.max_reject_fraction,
+            "column_map": self.column_map,
+        })
+    }
+}
+
+/// What a trial run tries (Phase 4).
+#[derive(Debug, Clone)]
+pub struct TrialOptions {
+    pub change: ConfigChange,
+    /// Where the run being repaired started reading.
+    pub cursor_start: Option<String>,
+    /// The last good run's snapshot of the table (0 for none).
+    pub base_snapshot: i64,
+}
 
 /// What kind of run to start.
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
-    /// manual, scheduled, retry or backfill.
+    /// manual, scheduled, retry, backfill, trial or repair.
     pub kind: &'static str,
     pub retry_of: Option<Uuid>,
     pub attempt: i32,
     pub backfill_from: Option<String>,
     pub backfill_to: Option<String>,
+    /// For a trial: the change to try and where to read from.
+    pub trial: Option<TrialOptions>,
 }
 
 impl RunOptions {
@@ -68,6 +103,16 @@ impl RunOptions {
             ..Self::default()
         }
     }
+
+    /// The first live run after an approved fix: it reads from the stored
+    /// cursor, so it picks up what the failed run could not load.
+    pub fn repair() -> Self {
+        Self {
+            kind: "repair",
+            attempt: 1,
+            ..Self::default()
+        }
+    }
 }
 
 /// Records a run as requested and announces it, inside `tx`. The event
@@ -83,7 +128,8 @@ pub async fn start_run(
 ) -> Result<pb::Run, Status> {
     let row = sqlx::query(
         "SELECT p.version, p.name, p.target_table, p.write_mode, p.primary_key, p.columns, \
-         p.checks, p.max_reject_fraction, p.cursor_column, p.cursor_value, s.kind, s.settings \
+         p.checks, p.max_reject_fraction, p.cursor_column, p.cursor_value, p.column_map, \
+         s.kind, s.settings \
          FROM pipelines p JOIN sources s ON s.id = p.source_id \
          WHERE p.id = $1 AND p.tenant_id = $2",
     )
@@ -94,8 +140,10 @@ pub async fn start_run(
     .map_err(db_error)?
     .ok_or_else(|| Status::not_found("pipeline not found"))?;
     let version: i32 = row.try_get("version").map_err(db_error)?;
-    let columns: serde_json::Value = row.try_get("columns").map_err(db_error)?;
-    let checks: serde_json::Value = row.try_get("checks").map_err(db_error)?;
+    let mut columns: serde_json::Value = row.try_get("columns").map_err(db_error)?;
+    let mut checks: serde_json::Value = row.try_get("checks").map_err(db_error)?;
+    let mut column_map: serde_json::Value = row.try_get("column_map").map_err(db_error)?;
+    let mut max_reject_fraction: f64 = row.try_get("max_reject_fraction").map_err(db_error)?;
     let settings: serde_json::Value = row.try_get("settings").map_err(db_error)?;
     let cursor_column: Option<String> = row.try_get("cursor_column").map_err(db_error)?;
     let stored_cursor: Option<String> = row.try_get("cursor_value").map_err(db_error)?;
@@ -121,11 +169,27 @@ pub async fn start_run(
     }
     // An incremental run starts where the last committed run stopped; a
     // backfill reads its own range and leaves the stored cursor alone.
-    let cursor_start = if backfill || cursor_column.is_none() {
+    let mut cursor_start = if backfill || cursor_column.is_none() {
         None
     } else {
         stored_cursor
     };
+    // A trial reads what the run it repairs read, with the proposed config.
+    let mut trial_base_snapshot = None;
+    let mut config_override = None;
+    if let Some(trial) = &options.trial {
+        cursor_start = if cursor_column.is_none() {
+            None
+        } else {
+            trial.cursor_start.clone()
+        };
+        columns = trial.change.columns.clone();
+        checks = trial.change.checks.clone();
+        column_map = trial.change.column_map.clone();
+        max_reject_fraction = trial.change.max_reject_fraction;
+        trial_base_snapshot = Some(trial.base_snapshot);
+        config_override = Some(trial.change.to_json());
+    }
 
     let spec = ev::PipelineSpec {
         pipeline_name: row.try_get("name").map_err(db_error)?,
@@ -136,19 +200,23 @@ pub async fn start_run(
         primary_key: row.try_get("primary_key").map_err(db_error)?,
         columns_json: columns.to_string(),
         checks_json: checks.to_string(),
-        max_reject_fraction: row.try_get("max_reject_fraction").map_err(db_error)?,
+        max_reject_fraction,
         cursor_column: cursor_column.clone().unwrap_or_default(),
         cursor_after: cursor_start.clone().unwrap_or_default(),
         run_kind: options.kind.to_string(),
         backfill_from: options.backfill_from.clone().unwrap_or_default(),
         backfill_to: options.backfill_to.clone().unwrap_or_default(),
+        column_map_json: column_map.to_string(),
+        trial_base_snapshot: trial_base_snapshot.unwrap_or_default(),
     };
 
     let run_id = Uuid::now_v7();
     let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO runs (id, tenant_id, pipeline_id, pipeline_version, status, requested_by, \
-         kind, retry_of, attempt, cursor_start, backfill_from, backfill_to) \
-         VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8, $9, $10, $11) RETURNING {RUN_COLUMNS}"
+         kind, retry_of, attempt, cursor_start, backfill_from, backfill_to, config_override, \
+         trial_base_snapshot) \
+         VALUES ($1, $2, $3, $4, 'requested', $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+         RETURNING {RUN_COLUMNS}"
     )))
     .bind(run_id)
     .bind(tenant_id)
@@ -161,6 +229,8 @@ pub async fn start_run(
     .bind(&cursor_start)
     .bind(&options.backfill_from)
     .bind(&options.backfill_to)
+    .bind(&config_override)
+    .bind(trial_base_snapshot)
     .fetch_one(&mut **tx)
     .await
     .map_err(db_error)?;
@@ -265,6 +335,7 @@ pub async fn retry_run(
         attempt: attempt.saturating_add(1),
         backfill_from: row.try_get("backfill_from").map_err(db_error)?,
         backfill_to: row.try_get("backfill_to").map_err(db_error)?,
+        trial: None,
     };
     let pipeline_id: Uuid = row.try_get("pipeline_id").map_err(db_error)?;
     start_run(tx, tenant_id, pipeline_id, requested_by, trace_id, &options)
@@ -431,6 +502,9 @@ pub fn run_from_row(row: &PgRow) -> Result<pb::Run, sqlx::Error> {
         backfill_from: row.try_get("backfill_from")?,
         backfill_to: row.try_get("backfill_to")?,
         retry_at: retry_at.map(timestamp),
+        pipeline_version: row.try_get("pipeline_version")?,
+        trial_base_snapshot: row.try_get("trial_base_snapshot")?,
+        table_rows: row.try_get("table_rows")?,
     })
 }
 
@@ -450,6 +524,7 @@ pub fn pipeline_from_row(
     let schedule: Option<String> = row.try_get("schedule")?;
     let columns: serde_json::Value = row.try_get("columns")?;
     let checks: serde_json::Value = row.try_get("checks")?;
+    let column_map: serde_json::Value = row.try_get("column_map")?;
     Ok(pb::Pipeline {
         id: row.try_get::<Uuid, _>("id")?.to_string(),
         name: row.try_get("name")?,
@@ -472,6 +547,7 @@ pub fn pipeline_from_row(
         retry_delay_secs: row.try_get("retry_delay_secs")?,
         cursor_value: row.try_get("cursor_value")?,
         last_run,
+        column_map_json: column_map.to_string(),
     })
 }
 

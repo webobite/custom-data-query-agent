@@ -17,6 +17,9 @@
 //! and reports the new cursor in `batch.staged`; the catalog stores it when
 //! the run commits. Backfill runs read an inclusive cursor range instead.
 //!
+//! Trial runs (Phase 4, a repair agent trying a fix) read the same rows as
+//! the run they repair and stage under `<tenant>/trials/<run>/` instead.
+//!
 //! Writing the staged file is safe to repeat (same key, same content), and
 //! the transaction records the event id, so a repeat delivery after a crash
 //! stages once and announces once.
@@ -31,7 +34,7 @@ use cdq_outbox::consumer::{ConsumerSettings, Delivery, Handler, run_consumer};
 use cdq_outbox::events::{enqueue_event, enqueue_run_failed, envelope, read_envelope};
 use cdq_outbox::nats::NatsSettings;
 use cdq_outbox::stages;
-use cdq_storage::{Storage, staging_key};
+use cdq_storage::{Storage, batch_key};
 use prost::Message;
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
@@ -205,7 +208,12 @@ impl Handler for RunRequestedHandler {
                     .await;
             }
         };
-        let read = if spec.run_kind == "backfill" {
+        // A trial (Phase 4) reads what the run it repairs read: the same
+        // cursor start, or the same backfill range.
+        let ranged = spec.run_kind == "backfill"
+            || (spec.run_kind == "trial"
+                && !(spec.backfill_from.is_empty() && spec.backfill_to.is_empty()));
+        let read = if ranged {
             let range = CursorRange {
                 from: non_empty(&spec.backfill_from).map(str::to_owned),
                 to: non_empty(&spec.backfill_to).map(str::to_owned),
@@ -223,8 +231,8 @@ impl Handler for RunRequestedHandler {
                     .await;
             }
         };
-        // A backfill never moves the stored cursor.
-        let cursor_end = if spec.run_kind == "backfill" {
+        // A backfill or a trial never moves the stored cursor.
+        let cursor_end = if spec.run_kind == "backfill" || spec.run_kind == "trial" {
             String::new()
         } else {
             read.cursor.clone().unwrap_or_default()
@@ -232,7 +240,7 @@ impl Handler for RunRequestedHandler {
         let rows_read = read.frame.height() as i64;
         let mut staged = frames::with_row_numbers(read.frame)?;
         let bytes = frames::to_parquet(&mut staged)?;
-        let batch_path = staging_key(&tenant, &event.run_id, "raw.parquet");
+        let batch_path = batch_key(&tenant, &event.run_id, &spec.run_kind, "raw.parquet");
         self.storage.put(&batch_path, bytes).await?;
         cdq_common::faults::crash_point("ingest.after_stage");
 

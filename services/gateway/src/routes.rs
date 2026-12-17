@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use crate::AppState;
 use crate::error::{ApiError, FieldError};
 use crate::limits::read_body;
-use crate::model::{QueryRequest, parse_json};
+use crate::model::{AskRequest, QueryRequest, parse_json};
 use crate::pipelines::{
     CreatePipeline, CreateSource, StartRollback, StartRun, alert_json, dead_letter_json,
     pipeline_json, reject_json, rollback_json, run_json, source_json,
@@ -92,7 +92,7 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> Response {
     (code, Json(body)).into_response()
 }
 
-async fn authorize(
+pub(crate) async fn authorize(
     state: &AppState,
     headers: &HeaderMap,
     scope: Scope,
@@ -105,7 +105,7 @@ async fn authorize(
     }
 }
 
-fn request_id(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-request-id")
         .and_then(|v| v.to_str().ok())
@@ -196,7 +196,7 @@ pub async fn schema(State(state): State<Arc<AppState>>, headers: HeaderMap) -> A
     Ok(Json(Value::Object(info)).into_response())
 }
 
-fn catalog(
+pub(crate) fn catalog(
     state: &AppState,
 ) -> Result<
     cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient<
@@ -209,7 +209,7 @@ fn catalog(
     ))
 }
 
-fn client_ip(
+pub(crate) fn client_ip(
     headers: &HeaderMap,
     connect: Option<&ConnectInfo<SocketAddr>>,
     trust: bool,
@@ -271,7 +271,7 @@ pub async fn create_pipeline(State(state): State<Arc<AppState>>, request: Reques
     Ok((StatusCode::CREATED, Json(pipeline_json(&pipeline))).into_response())
 }
 
-fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
+pub(crate) fn check_id(id: &str, field: &str) -> Result<(), ApiError> {
     uuid::Uuid::parse_str(id).map(|_| ()).map_err(|_| {
         ApiError::Validation(vec![FieldError {
             loc: vec!["path".into(), field.into()],
@@ -501,6 +501,172 @@ pub async fn list_alerts(
     Ok(Json(json!({ "alerts": items })).into_response())
 }
 
+/// `POST /v1/ask`: answers a question with one checked SELECT, or runs SQL
+/// an earlier answer returned. Every question is audited: who asked, from
+/// where, the question, the SQL and whether it was answered or refused.
+pub async fn ask(State(state): State<Arc<AppState>>, request: Request) -> ApiResult {
+    let (parts, body) = request.into_parts();
+    let ctx = authorize(&state, &parts.headers, Scope::Read).await?;
+    state
+        .ask_limiter
+        .check(&format!("{}\u{0}{}", ctx.tenant_id, ctx.subject))?;
+    let body = read_body(body).await?;
+    let req = parse_json::<AskRequest>(&body)
+        .and_then(AskRequest::into_proto)
+        .map_err(ApiError::Validation)?;
+    let mut client = state.ask.clone().ok_or(ApiError::Unavailable(
+        "Questions are not configured on this server; /v1/query still works",
+    ))?;
+    let ip = client_ip(
+        &parts.headers,
+        parts.extensions.get(),
+        state.settings.trust_proxy_headers,
+    );
+    let (question, sent_sql, limit, offset) =
+        (req.question.clone(), req.sql.clone(), req.limit, req.offset);
+    let grpc = state.internal(req, &ctx, "ask", request_id(&parts.headers))?;
+
+    let answer = match client.ask(grpc).await {
+        Ok(answer) => answer.into_inner(),
+        Err(status) => {
+            let (outcome, reason, sql, model) = if status.code() == tonic::Code::FailedPrecondition
+            {
+                let refusal = <cdq_contracts::ask::v1::AskRefusal as prost::Message>::decode(
+                    status.details(),
+                )
+                .unwrap_or_default();
+                ("refused", refusal.reason, Some(refusal.sql), refusal.model)
+            } else {
+                (
+                    "failed",
+                    format!("{:?}", status.code()),
+                    sent_sql.clone(),
+                    String::new(),
+                )
+            };
+            state
+                .audit_detail(
+                    &ctx,
+                    "ask",
+                    None,
+                    ip,
+                    json!({
+                        "question": question,
+                        "sql": sql,
+                        "outcome": outcome,
+                        "reason": reason,
+                        "model": (!model.is_empty()).then_some(model),
+                    }),
+                )
+                .await;
+            return Err(match status.code() {
+                tonic::Code::FailedPrecondition => ApiError::Refused {
+                    reason,
+                    message: status.message().to_string(),
+                },
+                tonic::Code::Unavailable => ApiError::Unavailable(
+                    "Questions cannot be answered right now; /v1/query still works",
+                ),
+                _ => ApiError::from(status),
+            });
+        }
+    };
+
+    let data: Value = serde_json::from_slice(&answer.rows_json).map_err(|err| {
+        tracing::error!(error = %err, "ask service sent invalid rows");
+        ApiError::Internal
+    })?;
+    let returned = data.as_array().map_or(0, Vec::len) as u64;
+    state
+        .audit_detail(
+            &ctx,
+            "ask",
+            None,
+            ip,
+            json!({
+                "question": question,
+                "sql": answer.sql,
+                "outcome": "answered",
+                "rows": answer.total_rows,
+                "masked_columns": answer.masked_columns,
+                "model": (!answer.model.is_empty()).then_some(&answer.model),
+            }),
+        )
+        .await;
+    Ok(Json(json!({
+        "question": question,
+        "sql": answer.sql,
+        "columns": answer.columns,
+        "data": data,
+        "metadata": {
+            "total_matches": answer.total_rows,
+            "returned": returned,
+            "limit": limit,
+            "offset": offset,
+            "has_more": u64::from(offset) + returned < answer.total_rows,
+            "capped": answer.capped,
+        },
+        "masked_columns": answer.masked_columns,
+        "tables": answer.tables,
+        "model": (!answer.model.is_empty()).then_some(answer.model),
+        // The data is the loaded file until the lake serves this path.
+        "snapshot_id": Value::Null,
+    }))
+    .into_response())
+}
+
+/// `GET /v1/audit`: the tenant's latest audit entries, newest first. Admin
+/// scope; needs `DATABASE_URL`.
+/// One audit entry: id, at, actor, action, target, source_ip, detail.
+type AuditRow = (
+    i64,
+    chrono::DateTime<chrono::Utc>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Value,
+);
+
+pub async fn list_audit(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<LimitQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> ApiResult {
+    let ctx = authorize(&state, &headers, Scope::Admin).await?;
+    let limit = limit_of(query)?;
+    let pool = state.pool.as_ref().ok_or(ApiError::Unavailable(
+        "The audit log needs a database on this server",
+    ))?;
+    let rows: Vec<AuditRow> = sqlx::query_as(
+        "SELECT id, at, actor, action, target, source_ip, detail FROM audit_log \
+             WHERE tenant_id = $1 ORDER BY at DESC, id DESC LIMIT $2",
+    )
+    .bind(&ctx.tenant_id)
+    .bind(i64::from(limit))
+    .fetch_all(pool)
+    .await
+    .map_err(|err| {
+        tracing::error!(error = %err, "could not read the audit log");
+        ApiError::Internal
+    })?;
+    let entries: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, at, actor, action, target, source_ip, detail)| {
+            json!({
+                "id": id,
+                "at": at.to_rfc3339(),
+                "actor": actor,
+                "action": action,
+                "target": target,
+                "source_ip": source_ip,
+                "detail": detail,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "entries": entries })).into_response())
+}
+
 /// Prometheus metrics, only when `METRICS_TOKEN` is set and sent as a
 /// bearer token. Otherwise the route does not exist.
 pub async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -538,7 +704,7 @@ fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
         == 0
 }
 
-fn query_error(msg: &str) -> ApiError {
+pub(crate) fn query_error(msg: &str) -> ApiError {
     ApiError::Validation(vec![FieldError {
         loc: vec!["query".into()],
         msg: msg.into(),

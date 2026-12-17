@@ -9,6 +9,9 @@ import "google/protobuf/timestamp.proto";
 
 service QualityService {
   rpc ListRejects(ListRejectsRequest) returns (ListRejectsResponse);
+  // Added in Phase 4: how one run's batch fared against its checks, with
+  // the column names the batch arrived with (names only, never values).
+  rpc GetBatchResult(GetBatchResultRequest) returns (BatchResult);
 }
 
 message ListRejectsRequest {
@@ -36,4 +39,29 @@ message ListRejectsResponse {
   // Rejects the run had in total, including rows not kept (each batch keeps
   // its first 1000 rejected rows).
   int64 total_for_run = 2;
+}
+
+message GetBatchResultRequest {
+  string run_id = 1;
+}
+
+message CheckCount {
+  string check = 1;
+  int64 failed_rows = 2;
+}
+
+message BatchResult {
+  string run_id = 1;
+  string table = 2;
+  int64 rows_read = 3;
+  int64 rows_passed = 4;
+  int64 rows_rejected = 5;
+  bool passed = 6;
+  // Why the batch failed, when it did.
+  optional string reason = 7;
+  repeated CheckCount checks = 8;
+  // Column names as the batch arrived, before any column map. Empty for
+  // batches checked before Phase 4.
+  repeated string columns_seen = 9;
+  google.protobuf.Timestamp checked_at = 10;
 }

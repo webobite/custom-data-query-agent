@@ -15,6 +15,9 @@ use serde_json::{Map, Number, Value as Json};
 
 use crate::Settings;
 
+mod sql;
+pub use sql::{SqlAnswer, SqlColumn, SqlTable};
+
 /// The table the sample CSV is loaded into.
 const TABLE: &str = "employees";
 /// A hidden column that keeps the file's row order, so sorting is stable and
@@ -41,6 +44,14 @@ pub enum QueryError {
     /// The query ran longer than the time limit.
     #[error("query timed out")]
     Timeout,
+    /// The SQL guard refused the SQL.
+    #[error("refused: {0}")]
+    Refused(cdq_sqlguard::Refusal),
+    /// Checked SQL that DuckDB could not run, such as a type mismatch. Holds
+    /// only DuckDB's error class (for example `Binder Error`), never its
+    /// message, which can quote values.
+    #[error("the SQL could not run ({0})")]
+    Sql(String),
     /// Anything else. The detail is logged, never sent to the caller.
     #[error("internal error: {0}")]
     Internal(String),
@@ -121,6 +132,12 @@ pub struct Engine {
     root: Mutex<Connection>,
     columns: Vec<String>,
     records: u64,
+    /// Each column's DuckDB type, in table order (the hidden row column left out).
+    types: Vec<(String, String)>,
+    /// Columns tagged as personal data, as named in the file.
+    personal: Vec<String>,
+    /// What checked SQL may read.
+    policy: cdq_sqlguard::Policy,
 }
 
 impl Engine {
@@ -171,6 +188,9 @@ impl Engine {
         ))?;
         let records: i64 =
             conn.query_row(&format!("SELECT count(*) FROM {TABLE}"), [], |r| r.get(0))?;
+        let (types, personal) = sql::create_views(&conn, &columns, &settings.personal_columns)?;
+        let mut policy = cdq_sqlguard::Policy::new(settings.sql_max_rows);
+        policy.allow_table(TABLE, &columns);
 
         // From here on the database cannot read or write files, and the
         // settings cannot be changed by any later statement.
@@ -183,6 +203,9 @@ impl Engine {
             root: Mutex::new(conn),
             columns,
             records: u64::try_from(records).unwrap_or(0),
+            types,
+            personal,
+            policy,
         })
     }
 
@@ -425,6 +448,34 @@ fn to_json(value: ValueRef<'_>) -> Json {
         ValueRef::Float(f) => float_json(f64::from(f)),
         ValueRef::Double(f) => float_json(f),
         ValueRef::Text(bytes) => Json::String(String::from_utf8_lossy(bytes).into_owned()),
+        ValueRef::HugeInt(i) => {
+            i64::try_from(i).map_or_else(|_| Json::String(i.to_string()), Json::from)
+        }
+        ValueRef::UHugeInt(i) => {
+            u64::try_from(i).map_or_else(|_| Json::String(i.to_string()), Json::from)
+        }
+        ValueRef::Decimal(d) => d
+            .to_string()
+            .parse::<f64>()
+            .map_or_else(|_| Json::String(d.to_string()), float_json),
+        ValueRef::Date32(days) => NaiveDate::from_ymd_opt(1970, 1, 1)
+            .and_then(|epoch| epoch.checked_add_signed(chrono::TimeDelta::days(i64::from(days))))
+            .map_or(Json::Null, |d| {
+                Json::String(d.format("%Y-%m-%d").to_string())
+            }),
+        ValueRef::Timestamp(unit, v) => {
+            let micros = match unit {
+                duckdb::types::TimeUnit::Second => v.checked_mul(1_000_000),
+                duckdb::types::TimeUnit::Millisecond => v.checked_mul(1_000),
+                duckdb::types::TimeUnit::Microsecond => Some(v),
+                duckdb::types::TimeUnit::Nanosecond => Some(v / 1_000),
+            };
+            micros
+                .and_then(chrono::DateTime::from_timestamp_micros)
+                .map_or(Json::Null, |t| {
+                    Json::String(t.naive_utc().format("%Y-%m-%d %H:%M:%S%.f").to_string())
+                })
+        }
         other => match other.to_owned() {
             Value::Text(s) => Json::String(s),
             v => Json::String(format!("{v:?}")),
@@ -460,6 +511,8 @@ mod tests {
             memory_limit_mb: 128,
             threads: 1,
             timeout_ms: 5_000,
+            personal_columns: vec!["name".into()],
+            sql_max_rows: 1_000,
         };
         let e = Engine::load(&settings).unwrap();
         Arc::new(e)

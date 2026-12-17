@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+cdq-agents.workspace = true
+cdq-ask.workspace = true
 cdq-catalog.workspace = true
 cdq-common.workspace = true
 cdq-gateway.workspace = true

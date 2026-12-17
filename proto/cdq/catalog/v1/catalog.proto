@@ -5,6 +5,7 @@ syntax = "proto3";
 // tenant. The tenant never comes from a request field.
 package cdq.catalog.v1;
 
+import "cdq/events/v1/events.proto";
 import "google/protobuf/timestamp.proto";
 
 service CatalogService {
@@ -35,6 +36,15 @@ service CatalogService {
   rpc ListDeadLetters(ListDeadLettersRequest) returns (ListDeadLettersResponse);
   // Alerts raised for failed runs, dead letters and high reject rates.
   rpc ListAlerts(ListAlertsRequest) returns (ListAlertsResponse);
+
+  // Added in Phase 4.
+  // Starts a trial run: the pipeline read again with a proposed config
+  // change, checked as usual, and tried against a private copy of the table
+  // at the last good run's snapshot. A trial never changes the pipeline, its
+  // cursor or any live table. Needs the repair scope.
+  rpc RequestTrial(RequestTrialRequest) returns (Run);
+  // Every config version a pipeline has had, newest first.
+  rpc ListPipelineVersions(ListPipelineVersionsRequest) returns (ListPipelineVersionsResponse);
 }
 
 enum SourceKind {
@@ -101,6 +111,9 @@ message CreatePipelineRequest {
   // it waits before each (default 300 seconds, doubled each time).
   optional int32 max_retries = 11;
   optional int32 retry_delay_secs = 12;
+  // Added in Phase 4: source column to table column, as a JSON object, for
+  // example {"hours_worked":"hours"}, applied before the checks.
+  optional string column_map_json = 13;
 }
 
 message Pipeline {
@@ -126,6 +139,8 @@ message Pipeline {
   // Set by GetPipeline and ListPipelines.
   optional google.protobuf.Timestamp next_run_at = 17;
   optional Run last_run = 18;
+  // Added in Phase 4: source column to table column, as a JSON object.
+  string column_map_json = 19;
 }
 
 message RequestRunRequest {
@@ -158,7 +173,9 @@ message Run {
   // The DuckLake snapshot the run committed, once it has.
   optional int64 snapshot_id = 11;
   // Added in Phase 2.
-  // manual, scheduled, retry or backfill.
+  // manual, scheduled, retry, backfill, trial (Phase 4: a repair agent's
+  // try of a proposed fix on a copy) or repair (the first run after an
+  // approved fix).
   string kind = 12;
   // The run this one retries, and which try it is (1 for a first run).
   optional string retry_of = 13;
@@ -172,6 +189,13 @@ message Run {
   optional string backfill_to = 19;
   // When the catalog will start the next retry by itself, if it will.
   optional google.protobuf.Timestamp retry_at = 20;
+  // Added in Phase 4.
+  // The pipeline config version the run used.
+  int32 pipeline_version = 21;
+  // For a trial: the snapshot of the table it was tried against.
+  optional int64 trial_base_snapshot = 22;
+  // Rows the table (for a trial, its private copy) held after the run.
+  optional int64 table_rows = 23;
 }
 
 message ListRunsRequest {
@@ -283,4 +307,32 @@ message StartDueRunsRequest {
 
 message StartDueRunsResponse {
   repeated Run started = 1;
+}
+
+message RequestTrialRequest {
+  string pipeline_id = 1;
+  // The failed run to try again: the trial reads the same cursor range.
+  string base_run_id = 2;
+  cdq.events.v1.PipelineConfigChange change = 3;
+  string requested_by = 4;
+}
+
+message ListPipelineVersionsRequest {
+  string pipeline_id = 1;
+}
+
+message PipelineVersion {
+  int32 version = 1;
+  // The config fields that make up the version, as a JSON object: columns,
+  // checks, max_reject_fraction and column_map.
+  string config_json = 2;
+  string changed_by = 3;
+  string reason = 4;
+  // The repair incident the version came from, if any.
+  optional string incident_id = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message ListPipelineVersionsResponse {
+  repeated PipelineVersion versions = 1;
 }
