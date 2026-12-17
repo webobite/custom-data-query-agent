@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# End-to-end check for the Phase 1 pipeline. It starts every service as its
-# own process against a real Postgres and NATS, then proves the three rules
-# Phase 1 has to meet:
+# End-to-end check for the pipeline. It starts every service as its own
+# process against a real Postgres and NATS, then proves the rules Phases 1
+# and 2 have to meet:
 #
 #   1. Loading the same file twice leaves no duplicate rows.
 #   2. A broken file is rejected and the lake table is left as it was.
 #   3. Killing any service mid-run and starting it again finishes the run
 #      exactly once.
+#   4. A Postgres source loads only new rows each run, a backfill reloads a
+#      range without moving the cursor, and a rollback restores a table and
+#      can itself be undone.
 #
 # Needs: built binaries (cargo build --bins), curl, jq, psql, a Postgres at
 # DATABASE_URL and a NATS server with JetStream at NATS_URL. Use a fresh NATS:
@@ -39,6 +42,8 @@ export EVENT_ACK_WAIT_SECS=4
 export EVENT_MAX_DELIVER=8
 export CDQ_ENABLE_TEST_FAULTS=true
 export DEFAULT_TENANT=default
+# The Phase 2 Postgres source reads a table in the same database.
+export CDQ_SECRET_E2E_SOURCE="$DATABASE_URL"
 export QUERY_GRPC_ADDR=127.0.0.1:50161 QUERY_GRPC_URL=http://127.0.0.1:50161
 export CATALOG_GRPC_ADDR=127.0.0.1:50162 CATALOG_GRPC_URL=http://127.0.0.1:50162
 export QUALITY_GRPC_ADDR=127.0.0.1:50163 QUALITY_GRPC_URL=http://127.0.0.1:50163
@@ -115,9 +120,9 @@ api() {
 }
 
 # Starts a run and waits until it is committed or failed. Prints the run.
-run_pipeline() {
-  local pipeline_id="$1" run_id status run
-  run_id="$(api POST "/v1/pipelines/$pipeline_id/runs" | jq -r .id)"
+run_pipeline() { # pipeline_id [body]
+  local pipeline_id="$1" body="${2:-}" run_id status run
+  run_id="$(api POST "/v1/pipelines/$pipeline_id/runs" "$body" | jq -r .id)"
   [[ "$run_id" != null && -n "$run_id" ]] || fail "could not start a run of $pipeline_id"
   for _ in $(seq 1 240); do
     run="$(api GET "/v1/runs/$run_id")"
@@ -152,7 +157,7 @@ inspect() { # table [key]
 
 # ---------------------------------------------------------------- setup
 psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
-  -c "DROP SCHEMA IF EXISTS catalog, ingest, quality, lakewriter, $LAKE_METADATA_SCHEMA CASCADE" \
+  -c "DROP SCHEMA IF EXISTS catalog, ingest, quality, lakewriter, e2e_source, $LAKE_METADATA_SCHEMA CASCADE" \
   || fail "could not reset the database schemas"
 
 cp "$repo/mcp-server-python/data/sample_data.csv" "$work/files/sample_data.csv"
@@ -263,4 +268,62 @@ for entry in "${crash_points[@]}"; do
   pass "a crash at $point is recovered and the run lands exactly once"
 done
 
-echo "All Phase 1 end-to-end checks passed."
+# ---------------------------------------------------------------- rule 4
+psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 \
+  -c "CREATE SCHEMA e2e_source" \
+  -c "CREATE TABLE e2e_source.orders (id bigint PRIMARY KEY, amount double precision)" \
+  -c "INSERT INTO e2e_source.orders VALUES (1, 10), (2, 20), (3, 30)" \
+  || fail "could not create the source table"
+pg_source="$(api POST /v1/sources '{"name":"shop-db","kind":"postgres","settings":{"url_env":"CDQ_SECRET_E2E_SOURCE","schema":"e2e_source","table":"orders"}}' | jq -r .id)"
+[[ "$pg_source" != null ]] || fail "could not create the Postgres source"
+inc="$(api POST /v1/pipelines "$(jq -n --arg s "$pg_source" '{name: "orders-incremental", source_id: $s,
+  target_table: "orders", write_mode: "append", cursor_column: "id",
+  columns: {id: "bigint", amount: "double"}, checks: [{check: "not_null", column: "id"}]}')" | jq -r .id)"
+[[ "$inc" != null ]] || fail "could not create the incremental pipeline"
+
+first="$(run_pipeline "$inc")"
+[[ "$(echo "$first" | jq -r .status)" == committed ]] || fail "first incremental run did not commit: $first"
+[[ "$(echo "$first" | jq -r .rows_loaded)" == 3 ]] || fail "first incremental run loaded the wrong rows: $first"
+[[ "$(echo "$first" | jq -r .cursor_end)" == 3 ]] || fail "first incremental run stopped at the wrong cursor: $first"
+first_snapshot="$(echo "$first" | jq -r .snapshot_id)"
+
+psql "$DATABASE_URL" -q -v ON_ERROR_STOP=1 -c "INSERT INTO e2e_source.orders VALUES (4, 40), (5, 50)"
+second="$(run_pipeline "$inc")"
+[[ "$(echo "$second" | jq -r .cursor_start)" == 3 ]] || fail "second incremental run did not start at the stored cursor: $second"
+[[ "$(echo "$second" | jq -r .rows_read)" == 2 ]] || fail "second incremental run read old rows again: $second"
+[[ "$(echo "$(inspect orders)" | jq -r .rows)" == 5 ]] || fail "orders should have 5 rows after two incremental runs"
+pass "a Postgres source with a cursor loads only the new rows on each run"
+
+backfill="$(run_pipeline "$inc" '{"backfill":true,"from":"1","to":"2"}')"
+[[ "$(echo "$backfill" | jq -r .status)" == committed ]] || fail "backfill did not commit: $backfill"
+[[ "$(echo "$backfill" | jq -r .kind)" == backfill ]] || fail "backfill run has the wrong kind: $backfill"
+[[ "$(echo "$backfill" | jq -r .rows_read)" == 2 ]] || fail "backfill read the wrong range: $backfill"
+[[ "$(api GET "/v1/pipelines/$inc" | jq -r .cursor_value)" == 5 ]] || fail "a backfill moved the stored cursor"
+backfill_snapshot="$(echo "$backfill" | jq -r .snapshot_id)"
+[[ "$(api GET "/v1/runs?pipeline_id=$inc" | jq -r '.runs | length')" == 3 ]] || fail "the runs list does not show the pipeline's 3 runs"
+pass "a backfill reloads its range and leaves the stored cursor alone"
+
+wait_rollback() { # snapshot_id -> prints the finished rollback
+  local id rb
+  id="$(api POST /v1/tables/orders/rollback "{\"snapshot_id\":$1}" | jq -r .id)"
+  [[ "$id" != null && -n "$id" ]] || fail "could not request a rollback to snapshot $1"
+  for _ in $(seq 1 120); do
+    rb="$(api GET "/v1/rollbacks/$id")"
+    [[ "$(echo "$rb" | jq -r .status)" != requested ]] && { echo "$rb"; return 0; }
+    sleep 0.5
+  done
+  fail "rollback $id did not finish: $rb"
+}
+rb="$(wait_rollback "$first_snapshot")"
+[[ "$(echo "$rb" | jq -r .status)" == done ]] || fail "rollback failed: $rb"
+[[ "$(echo "$(inspect orders)" | jq -r .rows)" == 3 ]] || fail "orders should have its first 3 rows after the rollback"
+rb="$(wait_rollback "$backfill_snapshot")"
+[[ "$(echo "$rb" | jq -r .status)" == done ]] || fail "undoing the rollback failed: $rb"
+[[ "$(echo "$(inspect orders)" | jq -r .rows)" == 7 ]] || fail "orders should have 7 rows again after undoing the rollback"
+pass "a rollback restores the table as a new snapshot and can be undone"
+
+failed_alerts="$(api GET /v1/alerts | jq '[.alerts[] | select(.kind == "run_failed")] | length')"
+[[ "$failed_alerts" -ge 3 ]] || fail "expected a run_failed alert for each broken file, got $failed_alerts"
+pass "failed runs raise alerts"
+
+echo "All end-to-end checks passed."

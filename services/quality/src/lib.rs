@@ -102,6 +102,7 @@ pub async fn serve(
 
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let result = tonic::transport::Server::builder()
+        .trace_fn(cdq_common::telemetry::grpc_span)
         .add_service(QualityServiceServer::with_interceptor(
             QualityGrpc::new(pool),
             key.interceptor(AUDIENCE),

@@ -7,7 +7,8 @@ use sqlx::{Postgres, Transaction};
 
 use crate::consumer::event_id_for;
 
-/// Version of every Phase 1 event shape.
+/// Version of every event shape. Phase 2 only added fields, which older
+/// readers skip, so the version is unchanged.
 pub const EVENT_VERSION: u32 = 1;
 
 /// Builds an envelope for the event of `stage` in `run_id`, with the stable
@@ -72,6 +73,7 @@ pub async fn enqueue_run_failed(
     reason: &str,
     rows_read: i64,
     rows_rejected: i64,
+    retryable: bool,
 ) -> anyhow::Result<()> {
     // One failure event per run, whichever stage fails it.
     let envelope = envelope(tenant_id, trace_id, run_id, "failed");
@@ -83,6 +85,7 @@ pub async fn enqueue_run_failed(
         reason: reason.chars().take(500).collect(),
         rows_read,
         rows_rejected,
+        retryable,
     };
     enqueue_event(tx, &envelope, crate::stages::RUN_FAILED, &event).await
 }

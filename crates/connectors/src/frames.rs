@@ -28,6 +28,49 @@ pub fn with_row_numbers(frame: DataFrame) -> PolarsResult<DataFrame> {
     frame.with_row_index(ROW_COLUMN.into(), Some(1))
 }
 
+/// Builds a frame of text columns from rows of optional strings, so every
+/// connector hands the quality service the same shape: text in, typed by the
+/// pipeline's contract.
+pub fn text_frame(columns: &[String], rows: &[Vec<Option<String>>]) -> PolarsResult<DataFrame> {
+    let mut series = Vec::with_capacity(columns.len());
+    for (i, name) in columns.iter().enumerate() {
+        let values: Vec<Option<&str>> = rows
+            .iter()
+            .map(|row| row.get(i).and_then(|v| v.as_deref()))
+            .collect();
+        series.push(Column::new(name.as_str().into(), values));
+    }
+    DataFrame::new_infer_height(series)
+}
+
+/// SHA-256 over rows of optional strings, with lengths and null markers so
+/// that no two different tables hash the same. Returns the hex digest and
+/// the number of value bytes.
+pub fn fingerprint_rows(columns: &[String], rows: &[Vec<Option<String>>]) -> (String, u64) {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut bytes = 0u64;
+    for name in columns {
+        hasher.update((name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+    }
+    for row in rows {
+        hasher.update(b"R");
+        for value in row {
+            match value {
+                Some(v) => {
+                    hasher.update(b"S");
+                    hasher.update((v.len() as u64).to_le_bytes());
+                    hasher.update(v.as_bytes());
+                    bytes += v.len() as u64;
+                }
+                None => hasher.update(b"N"),
+            }
+        }
+    }
+    (hex::encode(hasher.finalize()), bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

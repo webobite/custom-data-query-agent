@@ -8,7 +8,14 @@
 //!
 //! A source that cannot be read for good (missing file, bad settings, a file
 //! that is not the format it claims) fails the run at once with
-//! `run.failed.<tenant>`. A source that is only unreachable is retried.
+//! `run.failed.<tenant>`. A source that is only unreachable is retried; if it
+//! stays unreachable through every delivery, the run fails as `retryable`, so
+//! the catalog can start a new run later if the pipeline allows retries.
+//!
+//! Incremental pipelines: the spec carries the pipeline's cursor column and
+//! the cursor its last committed run stopped at. Ingest reads only newer rows
+//! and reports the new cursor in `batch.staged`; the catalog stores it when
+//! the run commits. Backfill runs read an inclusive cursor range instead.
 //!
 //! Writing the staged file is safe to repeat (same key, same content), and
 //! the transaction records the event id, so a repeat delivery after a crash
@@ -18,8 +25,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use cdq_common::config::{env_opt, env_parse};
-use cdq_connectors::files::FileEnv;
-use cdq_connectors::{ConnectorError, connector_for, frames};
+use cdq_connectors::{ConnectorEnv, ConnectorError, CursorRange, connector_for, frames};
 use cdq_contracts::events::v1 as ev;
 use cdq_outbox::consumer::{ConsumerSettings, Delivery, Handler, run_consumer};
 use cdq_outbox::events::{enqueue_event, enqueue_run_failed, envelope, read_envelope};
@@ -47,8 +53,10 @@ pub struct Settings {
     pub max_connections: u32,
     /// `NATS_URL` and friends (required: ingest only works from events).
     pub nats: NatsSettings,
-    /// `FILE_SOURCE_ROOT` and `SOURCE_MAX_BYTES`.
-    pub files: FileEnv,
+    /// Connector settings: `FILE_SOURCE_ROOT`, `SOURCE_MAX_BYTES`, the
+    /// `POSTGRES_SOURCE_*` and `REST_*` limits. Source secrets are read from
+    /// `CDQ_SECRET_*` variables when a run needs them.
+    pub connectors: ConnectorEnv,
 }
 
 impl Settings {
@@ -59,7 +67,7 @@ impl Settings {
             max_connections: env_parse("DB_MAX_CONNECTIONS", 5)?,
             nats: NatsSettings::from_env("cdq-ingest")
                 .ok_or_else(|| anyhow::anyhow!("NATS_URL is required for ingest"))?,
-            files: FileEnv::from_env()?,
+            connectors: ConnectorEnv::from_env()?,
         })
     }
 }
@@ -85,7 +93,7 @@ pub async fn serve(
         cdq_outbox::nats::start(&settings.nats, pool.clone(), stop_rx.clone()).await?;
     let consumer =
         ConsumerSettings::from_env(cdq_outbox::nats::RUNS_STREAM, CONSUMER, "run.requested.>")?;
-    let handler = Arc::new(RunRequestedHandler::new(pool, storage, settings.files));
+    let handler = Arc::new(RunRequestedHandler::new(pool, storage, settings.connectors));
     let consumer_task = tokio::spawn(run_consumer(js, consumer, handler, stop_rx));
 
     shutdown.await;
@@ -99,15 +107,15 @@ pub async fn serve(
 pub struct RunRequestedHandler {
     pool: PgPool,
     storage: Storage,
-    files: FileEnv,
+    connectors: ConnectorEnv,
 }
 
 impl RunRequestedHandler {
-    pub fn new(pool: PgPool, storage: Storage, files: FileEnv) -> Self {
+    pub fn new(pool: PgPool, storage: Storage, connectors: ConnectorEnv) -> Self {
         Self {
             pool,
             storage,
-            files,
+            connectors,
         }
     }
 
@@ -119,6 +127,7 @@ impl RunRequestedHandler {
         trace: &str,
         event: &ev::RunRequested,
         reason: &str,
+        retryable: bool,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         if !cdq_outbox::try_mark_processed(&mut tx, CONSUMER, event_id).await? {
@@ -150,8 +159,10 @@ impl RunRequestedHandler {
             reason,
             0,
             0,
+            retryable,
         )
         .await?;
+        metrics::counter!("cdq_runs_failed_total", "stage" => "ingest").increment(1);
         tx.commit().await?;
         tracing::warn!(run_id = %event.run_id, reason, "run failed at ingest");
         Ok(())
@@ -174,29 +185,49 @@ impl Handler for RunRequestedHandler {
                     &trace,
                     &event,
                     "the run request carries no pipeline spec; upgrade the catalog",
+                    false,
                 )
                 .await;
         };
         let run_id = Uuid::parse_str(&event.run_id)?;
         let pipeline_id = Uuid::parse_str(&event.pipeline_id)?;
 
-        let connector =
-            match connector_for(&spec.source_kind, &spec.source_settings_json, &self.files) {
-                Ok(c) => c,
-                Err(e) => {
-                    return self
-                        .fail(event_id, &tenant, &trace, &event, &e.to_string())
-                        .await;
-                }
+        let connector = match connector_for(
+            &spec.source_kind,
+            &spec.source_settings_json,
+            non_empty(&spec.cursor_column),
+            &self.connectors,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                return self
+                    .fail(event_id, &tenant, &trace, &event, &e.to_string(), false)
+                    .await;
+            }
+        };
+        let read = if spec.run_kind == "backfill" {
+            let range = CursorRange {
+                from: non_empty(&spec.backfill_from).map(str::to_owned),
+                to: non_empty(&spec.backfill_to).map(str::to_owned),
             };
-        let read = match connector.read(None).await {
+            connector.read_range(&range).await
+        } else {
+            connector.read(non_empty(&spec.cursor_after)).await
+        };
+        let read = match read {
             Ok(r) => r,
             Err(e @ ConnectorError::Unavailable(_)) => return Err(e.into()),
             Err(e) => {
                 return self
-                    .fail(event_id, &tenant, &trace, &event, &e.to_string())
+                    .fail(event_id, &tenant, &trace, &event, &e.to_string(), false)
                     .await;
             }
+        };
+        // A backfill never moves the stored cursor.
+        let cursor_end = if spec.run_kind == "backfill" {
+            String::new()
+        } else {
+            read.cursor.clone().unwrap_or_default()
         };
         let rows_read = read.frame.height() as i64;
         let mut staged = frames::with_row_numbers(read.frame)?;
@@ -232,9 +263,12 @@ impl Handler for RunRequestedHandler {
             batch_path,
             rows_read,
             source_fingerprint: read.fingerprint,
+            cursor_end,
         };
         enqueue_event(&mut tx, &env, stages::BATCH_STAGED, &out).await?;
         tx.commit().await?;
+        metrics::counter!("cdq_rows_read_total", "source_kind" => connector.kind())
+            .increment(u64::try_from(rows_read).unwrap_or(0));
         tracing::info!(run_id = %event.run_id, rows_read, "batch staged");
         Ok(())
     }
@@ -251,7 +285,12 @@ impl Handler for RunRequestedHandler {
                 "could not read the source after {} tries: {error}",
                 delivery.attempt
             ),
+            true,
         )
         .await
     }
+}
+
+fn non_empty(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
 }

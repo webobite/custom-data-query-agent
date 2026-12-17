@@ -27,6 +27,7 @@ fn stopped(rx: &watch::Receiver<bool>) -> impl Future<Output = ()> + Send + 'sta
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     cdq_common::telemetry::init("allinone");
+    cdq_common::telemetry::serve_metrics_from_env()?;
     let key = InternalKey::random();
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -107,5 +108,6 @@ async fn main() -> anyhow::Result<()> {
     {
         tracing::warn!("services did not stop within 10 seconds");
     }
+    cdq_common::telemetry::shutdown();
     result
 }
