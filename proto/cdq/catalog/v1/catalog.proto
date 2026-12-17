@@ -18,6 +18,23 @@ service CatalogService {
   // gateway when GitHub Actions cron (or any other timer) pings it. Safe to
   // call often or twice: each scheduled time starts at most one run.
   rpc StartDueRuns(StartDueRunsRequest) returns (StartDueRunsResponse);
+
+  // Added in Phase 2.
+  // Run history, newest first, for one pipeline or all of them.
+  rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
+  // Starts a new run of a failed run's pipeline, recorded as its retry.
+  rpc RetryRun(RetryRunRequest) returns (Run);
+  rpc ListPipelines(ListPipelinesRequest) returns (ListPipelinesResponse);
+  // A pipeline with its last run, next scheduled time and stored cursor.
+  rpc GetPipeline(GetPipelineRequest) returns (Pipeline);
+  // Puts a lake table back to an earlier snapshot. The lake writer does the
+  // work; the rollback record says how it went.
+  rpc RequestRollback(RequestRollbackRequest) returns (Rollback);
+  rpc GetRollback(GetRollbackRequest) returns (Rollback);
+  // Events that failed every delivery and were set aside.
+  rpc ListDeadLetters(ListDeadLettersRequest) returns (ListDeadLettersResponse);
+  // Alerts raised for failed runs, dead letters and high reject rates.
+  rpc ListAlerts(ListAlertsRequest) returns (ListAlertsResponse);
 }
 
 enum SourceKind {
@@ -79,6 +96,11 @@ message CreatePipelineRequest {
   // Largest share of rows (0 to 1) that may be rejected before the whole
   // batch fails. Default 0: any rejected row fails the run.
   optional double max_reject_fraction = 10;
+  // How many times the catalog starts a new run by itself after a run fails
+  // because its source stayed unreachable (0 to 10, default 0), and how long
+  // it waits before each (default 300 seconds, doubled each time).
+  optional int32 max_retries = 11;
+  optional int32 retry_delay_secs = 12;
 }
 
 message Pipeline {
@@ -95,12 +117,27 @@ message Pipeline {
   string columns_json = 11;
   string checks_json = 12;
   double max_reject_fraction = 13;
+  // Added in Phase 2.
+  int32 max_retries = 14;
+  int32 retry_delay_secs = 15;
+  // Where the next incremental run starts: the cursor the last committed run
+  // stopped at. Empty until a run with a cursor commits.
+  optional string cursor_value = 16;
+  // Set by GetPipeline and ListPipelines.
+  optional google.protobuf.Timestamp next_run_at = 17;
+  optional Run last_run = 18;
 }
 
 message RequestRunRequest {
   string pipeline_id = 1;
   // Who asked, for the run record. Set by the gateway from the key.
   string requested_by = 2;
+  // Added in Phase 2: a backfill reads the inclusive range of cursor values
+  // from..to (either may be left out; both left out reloads everything) and
+  // does not move the pipeline's stored cursor.
+  bool backfill = 3;
+  optional string backfill_from = 4;
+  optional string backfill_to = 5;
 }
 
 message GetRunRequest {
@@ -120,6 +157,123 @@ message Run {
   optional string error = 10;
   // The DuckLake snapshot the run committed, once it has.
   optional int64 snapshot_id = 11;
+  // Added in Phase 2.
+  // manual, scheduled, retry or backfill.
+  string kind = 12;
+  // The run this one retries, and which try it is (1 for a first run).
+  optional string retry_of = 13;
+  int32 attempt = 14;
+  // ingest, quality or lakewriter, when the run failed.
+  optional string failed_stage = 15;
+  // The cursor the run read from and the one it stopped at.
+  optional string cursor_start = 16;
+  optional string cursor_end = 17;
+  optional string backfill_from = 18;
+  optional string backfill_to = 19;
+  // When the catalog will start the next retry by itself, if it will.
+  optional google.protobuf.Timestamp retry_at = 20;
+}
+
+message ListRunsRequest {
+  optional string pipeline_id = 1;
+  // requested, staged, checked, committed or failed.
+  optional string status = 2;
+  // 1 to 200, default 50.
+  int32 limit = 3;
+  // The next_page_token of an earlier answer.
+  optional string page_token = 4;
+}
+
+message ListRunsResponse {
+  repeated Run runs = 1;
+  optional string next_page_token = 2;
+}
+
+message RetryRunRequest {
+  string run_id = 1;
+  string requested_by = 2;
+}
+
+message ListPipelinesRequest {}
+
+message ListPipelinesResponse {
+  repeated Pipeline pipelines = 1;
+}
+
+message GetPipelineRequest {
+  string pipeline_id = 1;
+}
+
+enum RollbackStatus {
+  ROLLBACK_STATUS_UNSPECIFIED = 0;
+  ROLLBACK_STATUS_REQUESTED = 1;
+  ROLLBACK_STATUS_DONE = 2;
+  ROLLBACK_STATUS_FAILED = 3;
+}
+
+message RequestRollbackRequest {
+  string table = 1;
+  // A snapshot a committed run (or an earlier rollback) of this table made.
+  int64 snapshot_id = 2;
+  string requested_by = 3;
+}
+
+message GetRollbackRequest {
+  string rollback_id = 1;
+}
+
+message Rollback {
+  string id = 1;
+  string table = 2;
+  int64 snapshot_id = 3;
+  RollbackStatus status = 4;
+  string requested_by = 5;
+  google.protobuf.Timestamp requested_at = 6;
+  optional google.protobuf.Timestamp finished_at = 7;
+  optional int64 new_snapshot_id = 8;
+  int64 rows = 9;
+  optional string error = 10;
+}
+
+message ListDeadLettersRequest {
+  // 1 to 200, default 50.
+  int32 limit = 1;
+}
+
+message DeadLetter {
+  string id = 1;
+  string subject = 2;
+  string consumer = 3;
+  // The run the event was about, when it was about one.
+  optional string run_id = 4;
+  uint32 deliveries = 5;
+  string error = 6;
+  google.protobuf.Timestamp dead_at = 7;
+}
+
+message ListDeadLettersResponse {
+  repeated DeadLetter dead_letters = 1;
+}
+
+message ListAlertsRequest {
+  // 1 to 200, default 50.
+  int32 limit = 1;
+}
+
+message Alert {
+  string id = 1;
+  // run_failed, dead_letter or high_reject_rate.
+  string kind = 2;
+  string message = 3;
+  optional string run_id = 4;
+  optional string pipeline_id = 5;
+  google.protobuf.Timestamp created_at = 6;
+  // When the webhook took it, if one is set.
+  optional google.protobuf.Timestamp sent_at = 7;
+}
+
+message ListAlertsResponse {
+  repeated Alert alerts = 1;
 }
 
 message StartDueRunsRequest {

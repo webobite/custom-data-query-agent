@@ -82,6 +82,7 @@ pub async fn serve(
     let service = grpc::QueryGrpc::new(engine, settings.timeout_ms);
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     tonic::transport::Server::builder()
+        .trace_fn(cdq_common::telemetry::grpc_span)
         .add_service(QueryServiceServer::with_interceptor(
             service,
             key.interceptor(AUDIENCE),

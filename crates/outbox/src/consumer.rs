@@ -9,8 +9,14 @@
 //! and deterministic ids (see [`event_id_for`]).
 //!
 //! When a handler keeps failing, the message is retried with growing delays
-//! up to `max_deliver` times. On the last try the handler's
+//! up to `max_deliver` times. Before the last try is used up, the message is
+//! copied to the dead-letter stream (`dlq.<consumer>.<subject>`, with the
+//! error, consumer and delivery count in headers) and the handler's
 //! [`Handler::give_up`] runs, so the run is marked failed instead of hanging.
+//! If even that fails on the very last delivery, the message is terminated
+//! anyway: it is safe in the dead-letter stream, and the catalog, which
+//! records every dead letter, fails the run it was about and raises an alert.
+//! Nothing is left stuck waiting for a delivery that will never come.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,12 +62,33 @@ impl ConsumerSettings {
 }
 
 /// A message handed to a handler.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Delivery {
     pub subject: String,
     pub payload: bytes::Bytes,
     /// 1 on the first delivery.
     pub attempt: i64,
+    /// The message's headers (trace ids, dead-letter details).
+    pub headers: Vec<(String, String)>,
+}
+
+impl Delivery {
+    /// The first value of header `name`, compared without case.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Headers on a dead letter.
+pub mod dead_letter_headers {
+    pub const CONSUMER: &str = "Cdq-Dead-Consumer";
+    pub const SUBJECT: &str = "Cdq-Dead-Subject";
+    pub const ERROR: &str = "Cdq-Dead-Error";
+    pub const DELIVERIES: &str = "Cdq-Dead-Deliveries";
+    pub const STREAM_SEQUENCE: &str = "Cdq-Dead-Stream-Sequence";
 }
 
 /// What a service does with one message.
@@ -162,7 +189,7 @@ pub async fn run_consumer<H: Handler>(
             };
             while let Some(next) = messages.next().await {
                 match next {
-                    Ok(message) => process(&settings, handler.as_ref(), message).await,
+                    Ok(message) => process(&js, &settings, handler.as_ref(), message).await,
                     Err(err) => {
                         tracing::warn!(durable = %settings.durable, error = %err, "receive failed");
                         break;
@@ -175,16 +202,41 @@ pub async fn run_consumer<H: Handler>(
 }
 
 async fn process<H: Handler>(
+    js: &jetstream::Context,
     settings: &ConsumerSettings,
     handler: &H,
     message: jetstream::Message,
 ) {
-    let attempt = message.info().map(|i| i.delivered).unwrap_or(1);
+    let info = message.info().ok();
+    let attempt = info.as_ref().map_or(1, |i| i.delivered);
+    let stream_sequence = info.as_ref().map_or(0, |i| i.stream_sequence);
+    let headers: Vec<(String, String)> = message
+        .headers
+        .as_ref()
+        .map(|h| {
+            h.iter()
+                .flat_map(|(k, values)| {
+                    values
+                        .iter()
+                        .map(move |v| (k.to_string(), v.as_str().to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let delivery = Delivery {
         subject: message.subject.to_string(),
         payload: message.payload.clone(),
         attempt,
+        headers,
     };
+    let span = cdq_common::telemetry::event_span(
+        &settings.durable,
+        &delivery.subject,
+        attempt,
+        delivery.header("traceparent"),
+        delivery.header("Cdq-Trace-Id"),
+    );
+    let _guard = span.enter();
 
     // Tell JetStream the message is still being worked on, so a long batch
     // is not handed to another copy of the service.
@@ -196,11 +248,15 @@ async fn process<H: Handler>(
             let _ = ticker_msg.ack_with(AckKind::Progress).await;
         }
     });
+    let started = std::time::Instant::now();
     let result = handler.handle(&delivery).await;
     ticker.abort();
+    metrics::histogram!("cdq_event_handle_seconds", "consumer" => settings.durable.clone())
+        .record(started.elapsed().as_secs_f64());
 
     match result {
         Ok(()) => {
+            count(settings, "ok");
             cdq_common::faults::crash_point(&format!("{}.before_ack", settings.durable));
             if let Err(err) = message.double_ack().await {
                 // The work is committed; a repeat delivery will be skipped.
@@ -208,25 +264,107 @@ async fn process<H: Handler>(
             }
         }
         Err(err) if attempt + 1 >= settings.max_deliver => {
+            let last = attempt >= settings.max_deliver;
             tracing::error!(subject = %delivery.subject, attempt, error = %format!("{err:#}"), "giving up on event");
-            match handler.give_up(&delivery, &err).await {
-                Ok(()) => {
+            // A dead letter that cannot be recorded is not copied again, so
+            // the dead-letter stream never feeds itself.
+            let dead = if delivery
+                .subject
+                .starts_with(&format!("{}.", crate::nats::DEAD_LETTER_PREFIX))
+            {
+                Ok(())
+            } else {
+                dead_letter(js, settings, &delivery, stream_sequence, &err).await
+            };
+            if let Err(e) = &dead {
+                tracing::error!(error = %format!("{e:#}"), "could not copy the event to the dead-letter stream");
+            }
+            let given_up = handler.give_up(&delivery, &err).await;
+            if let Err(e) = &given_up {
+                tracing::error!(error = %format!("{e:#}"), "could not record the failure");
+            }
+            match (dead.is_ok(), given_up.is_ok(), last) {
+                (true, true, _) => {
+                    count(settings, "dead_letter");
                     let _ = message.double_ack().await;
                 }
-                Err(give_up_err) => {
-                    tracing::error!(error = %format!("{give_up_err:#}"), "could not record the failure; will retry");
+                (_, _, false) => {
+                    // One delivery is left: try both again.
+                    count(settings, "retry");
                     let _ = message
                         .ack_with(AckKind::Nak(Some(retry_delay(attempt))))
                         .await;
                 }
+                (dead_ok, _, true) => {
+                    count(settings, "dead_letter");
+                    if !dead_ok {
+                        tracing::error!(subject = %delivery.subject, stream_sequence, "event dropped after its last delivery; it is still in its stream at this sequence");
+                    }
+                    let _ = message.ack_with(AckKind::Term).await;
+                }
             }
         }
         Err(err) => {
+            count(settings, "retry");
             let delay = retry_delay(attempt);
             tracing::warn!(subject = %delivery.subject, attempt, retry_in = ?delay, error = %format!("{err:#}"), "event failed; will retry");
             let _ = message.ack_with(AckKind::Nak(Some(delay))).await;
         }
     }
+}
+
+fn count(settings: &ConsumerSettings, outcome: &'static str) {
+    metrics::counter!("cdq_events_total", "consumer" => settings.durable.clone(), "outcome" => outcome)
+        .increment(1);
+}
+
+/// The dead-letter subject for an event `consumer` could not handle.
+pub fn dead_letter_subject(consumer: &str, subject: &str) -> String {
+    format!("{}.{consumer}.{subject}", crate::nats::DEAD_LETTER_PREFIX)
+}
+
+/// Copies a message to the dead-letter stream. The message id is fixed per
+/// consumer and stream position, so trying again does not copy it twice.
+pub async fn dead_letter(
+    js: &jetstream::Context,
+    settings: &ConsumerSettings,
+    delivery: &Delivery,
+    stream_sequence: u64,
+    error: &anyhow::Error,
+) -> anyhow::Result<()> {
+    use dead_letter_headers as h;
+    let mut headers = async_nats::HeaderMap::new();
+    let msg_id = format!(
+        "dlq:{}:{}:{stream_sequence}",
+        settings.durable, delivery.subject
+    );
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, msg_id.as_str());
+    headers.insert(h::CONSUMER, settings.durable.as_str());
+    headers.insert(h::SUBJECT, delivery.subject.as_str());
+    headers.insert(h::ERROR, header_safe(&format!("{error:#}")).as_str());
+    headers.insert(h::DELIVERIES, delivery.attempt.to_string().as_str());
+    headers.insert(h::STREAM_SEQUENCE, stream_sequence.to_string().as_str());
+    for (k, v) in &delivery.headers {
+        if k.eq_ignore_ascii_case("Cdq-Trace-Id") || k.eq_ignore_ascii_case("traceparent") {
+            headers.insert(k.as_str(), v.as_str());
+        }
+    }
+    js.publish_with_headers(
+        dead_letter_subject(&settings.durable, &delivery.subject),
+        headers,
+        delivery.payload.clone(),
+    )
+    .await?
+    .await?;
+    Ok(())
+}
+
+/// One line of at most 500 characters, so an error fits in a header.
+fn header_safe(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(500)
+        .collect()
 }
 
 #[cfg(test)]
@@ -239,6 +377,16 @@ mod tests {
         assert_eq!(retry_delay(2), Duration::from_secs(2));
         assert_eq!(retry_delay(4), Duration::from_secs(8));
         assert_eq!(retry_delay(100), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn dead_letters_keep_the_subject_and_a_clean_error() {
+        assert_eq!(
+            dead_letter_subject("ingest", "run.requested.acme"),
+            "dlq.ingest.run.requested.acme"
+        );
+        assert_eq!(header_safe("a\nb\r\nc"), "a b  c");
+        assert_eq!(header_safe(&"x".repeat(900)).len(), 500);
     }
 
     #[test]

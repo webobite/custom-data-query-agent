@@ -7,8 +7,12 @@
 //! delivered again after a crash is never written twice. Then, in one
 //! Postgres transaction, it records the commit and announces
 //! `batch.committed.<tenant>`, and finally deletes the run's staged files.
+//!
+//! Since Phase 2 it also does table rollbacks (`table.rollback.<tenant>`,
+//! see [`rollback`]).
 
 pub mod lake;
+pub mod rollback;
 
 use std::future::Future;
 use std::io::Write;
@@ -131,12 +135,20 @@ pub async fn serve(
         cdq_outbox::nats::start(&settings.nats, pool.clone(), stop_rx.clone()).await?;
     let consumer =
         ConsumerSettings::from_env(cdq_outbox::nats::BATCHES_STREAM, CONSUMER, "batch.passed.>")?;
+    let rollbacks = ConsumerSettings::from_env(
+        cdq_outbox::nats::TABLES_STREAM,
+        rollback::CONSUMER,
+        "table.rollback.>",
+    )?;
+    let rollback_handler = Arc::new(rollback::RollbackHandler::new(pool.clone(), lake.clone()));
     let handler = Arc::new(PassedHandler::new(pool, storage, lake));
-    let consumer_task = tokio::spawn(run_consumer(js, consumer, handler, stop_rx));
+    let consumer_task = tokio::spawn(run_consumer(js.clone(), consumer, handler, stop_rx.clone()));
+    let rollback_task = tokio::spawn(run_consumer(js, rollbacks, rollback_handler, stop_rx));
 
     shutdown.await;
     let _ = stop_tx.send(true);
     let _ = consumer_task.await;
+    let _ = rollback_task.await;
     let _ = relay.await;
     Ok(())
 }
@@ -164,6 +176,7 @@ impl PassedHandler {
         trace: &str,
         event: &ev::BatchPassed,
         reason: &str,
+        retryable: bool,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
         if cdq_outbox::try_mark_processed(&mut tx, CONSUMER, event_id).await? {
@@ -177,8 +190,10 @@ impl PassedHandler {
                 reason,
                 event.rows_read,
                 event.rows_rejected,
+                retryable,
             )
             .await?;
+            metrics::counter!("cdq_runs_failed_total", "stage" => "lakewriter").increment(1);
         }
         tx.commit().await?;
         tracing::warn!(run_id = %event.run_id, reason, "run failed at the lake writer");
@@ -197,7 +212,11 @@ impl Handler for PassedHandler {
         let spec = event.spec.clone().unwrap_or_default();
         let write_mode: WriteMode = match spec.write_mode.parse() {
             Ok(m) => m,
-            Err(e) => return self.fail(event_id, &tenant, &trace, &event, &e).await,
+            Err(e) => {
+                return self
+                    .fail(event_id, &tenant, &trace, &event, &e, false)
+                    .await;
+            }
         };
         if !cdq_common::pipeline::is_valid_ident(&spec.target_table) {
             return self
@@ -207,6 +226,7 @@ impl Handler for PassedHandler {
                     &trace,
                     &event,
                     "the target table name is not valid",
+                    false,
                 )
                 .await;
         }
@@ -223,6 +243,7 @@ impl Handler for PassedHandler {
                         &trace,
                         &event,
                         "the checked batch is missing",
+                        false,
                     )
                     .await;
             }
@@ -281,6 +302,10 @@ impl Handler for PassedHandler {
         };
         enqueue_event(&mut tx, &env, stages::BATCH_COMMITTED, &out).await?;
         tx.commit().await?;
+        if !result.already_committed {
+            metrics::counter!("cdq_rows_loaded_total")
+                .increment(u64::try_from(rows_loaded).unwrap_or(0));
+        }
         tracing::info!(
             run_id = %event.run_id,
             snapshot = result.snapshot_id,
@@ -307,6 +332,7 @@ impl Handler for PassedHandler {
                 "could not write to the lake after {} tries: {error}",
                 delivery.attempt
             ),
+            true,
         )
         .await
     }

@@ -109,6 +109,16 @@ pub mod stages {
     pub const BATCH_STAGED: &str = "batch.staged";
     pub const BATCH_PASSED: &str = "batch.passed";
     pub const BATCH_COMMITTED: &str = "batch.committed";
+    /// Asks the lake writer to put a table back to an earlier snapshot.
+    pub const TABLE_ROLLBACK: &str = "table.rollback";
+    /// The lake writer's answer to a rollback.
+    pub const TABLE_ROLLED_BACK: &str = "table.rolled_back";
+}
+
+/// The tenant at the end of an event subject (`<stage>.<tenant>`).
+pub fn tenant_of_subject(subject: &str) -> Option<&str> {
+    let tenant = subject.rsplit('.').next()?;
+    cdq_common::tenancy::is_valid_tenant_id(tenant).then_some(tenant)
 }
 
 /// Builds a subject such as `run.requested.<tenant>`.
@@ -124,5 +134,11 @@ mod tests {
             super::subject("run.requested", "acme"),
             "run.requested.acme"
         );
+        assert_eq!(super::tenant_of_subject("batch.staged.acme"), Some("acme"));
+        assert_eq!(
+            super::tenant_of_subject("dlq.ingest.run.requested.acme"),
+            Some("acme")
+        );
+        assert_eq!(super::tenant_of_subject("batch.staged.Bad!"), None);
     }
 }

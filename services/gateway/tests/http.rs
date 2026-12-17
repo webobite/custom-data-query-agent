@@ -62,6 +62,7 @@ async fn harness(api_key: Option<&str>, burst: u32) -> Harness {
             mode: TenancyMode::Single,
             default_tenant: "default".into(),
         },
+        metrics_token: None,
     };
     let state = cdq_gateway::build_state(settings, key).await.unwrap();
     Harness {
@@ -292,5 +293,6 @@ fn test_settings() -> Settings {
             mode: TenancyMode::Single,
             default_tenant: "default".into(),
         },
+        metrics_token: None,
     }
 }

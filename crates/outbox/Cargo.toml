@@ -16,6 +16,7 @@ cdq-common.workspace = true
 cdq-contracts.workspace = true
 chrono.workspace = true
 futures.workspace = true
+metrics.workspace = true
 prost.workspace = true
 prost-types.workspace = true
 sqlx.workspace = true

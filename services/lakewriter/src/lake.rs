@@ -352,6 +352,127 @@ pub fn commit(config: &LakeConfig, req: &CommitRequest) -> anyhow::Result<Commit
     })
 }
 
+/// What a rollback did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackResult {
+    /// The new snapshot holding the restored rows.
+    pub snapshot_id: i64,
+    /// Rows in the table after the rollback.
+    pub rows: i64,
+    /// True when this rollback had already been done and nothing changed.
+    pub already_done: bool,
+}
+
+/// Why a rollback cannot be done, as opposed to an error worth retrying.
+#[derive(Debug, thiserror::Error)]
+pub enum RollbackRefused {
+    #[error("snapshot {0} does not exist in the lake")]
+    NoSnapshot(i64),
+    #[error("the table did not exist at snapshot {0}")]
+    NoTable(i64),
+}
+
+fn rollback_info(rollback_id: &str) -> String {
+    serde_json::json!({ "rollback_id": rollback_id }).to_string()
+}
+
+/// Puts `tenant.table` back to how it was at `snapshot_id`, as one new
+/// snapshot: every row is replaced by the rows the table held then. Earlier
+/// snapshots stay, so a rollback can itself be rolled back. The commit
+/// message holds the rollback id, so doing the same rollback again changes
+/// nothing.
+pub fn rollback(
+    config: &LakeConfig,
+    tenant: &str,
+    table_name: &str,
+    snapshot_id: i64,
+    rollback_id: &str,
+) -> anyhow::Result<RollbackResult> {
+    let conn = open(config)?;
+    let table = format!("lake.{}.{}", ident(tenant), ident(table_name));
+    let info = rollback_info(rollback_id);
+    let done = conn
+        .query_row(
+            "SELECT max(snapshot_id) FROM lake.snapshots() WHERE commit_extra_info = ?",
+            params![info],
+            |r| r.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(done) = done {
+        let rows = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {table} AT (VERSION => {done})"),
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        return Ok(RollbackResult {
+            snapshot_id: done,
+            rows,
+            already_done: true,
+        });
+    }
+    let exists: i64 = conn.query_row(
+        "SELECT count(*) FROM lake.snapshots() WHERE snapshot_id = ?",
+        params![snapshot_id],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        return Err(RollbackRefused::NoSnapshot(snapshot_id).into());
+    }
+    if conn
+        .query_row(
+            &format!("SELECT count(*) FROM {table} AT (VERSION => {snapshot_id})"),
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .is_err()
+    {
+        return Err(RollbackRefused::NoTable(snapshot_id).into());
+    }
+    conn.execute_batch("BEGIN TRANSACTION")?;
+    let result = (|| -> anyhow::Result<i64> {
+        conn.execute(&format!("DELETE FROM {table}"), [])?;
+        let rows = conn.execute(
+            &format!(
+                "INSERT INTO {table} BY NAME SELECT * FROM {table} AT (VERSION => {snapshot_id})"
+            ),
+            [],
+        )?;
+        conn.execute(
+            "CALL lake.set_commit_message('cdq', ?, extra_info => ?)",
+            params![
+                format!("rollback {rollback_id} to snapshot {snapshot_id}"),
+                info
+            ],
+        )?;
+        Ok(i64::try_from(rows).unwrap_or(i64::MAX))
+    })();
+    let rows = match result {
+        Ok(rows) => {
+            conn.execute_batch("COMMIT")?;
+            rows
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(err);
+        }
+    };
+    let new_snapshot = conn
+        .query_row(
+            "SELECT max(snapshot_id) FROM lake.snapshots() WHERE commit_extra_info = ?",
+            params![info],
+            |r| r.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0);
+    Ok(RollbackResult {
+        snapshot_id: new_snapshot,
+        rows,
+        already_done: false,
+    })
+}
+
 /// Summarises a table: rows, snapshots, rows per run, repeated keys.
 pub fn inspect(
     config: &LakeConfig,
@@ -485,6 +606,25 @@ mod tests {
         assert_eq!(report.rows, 4);
         assert_eq!(report.duplicate_keys, Some(2));
         assert_eq!(report.commits, 2);
+        // Roll back to the first merge: two rows, as one new snapshot; doing
+        // it again changes nothing.
+        let back = rollback(&config, "default", "people", r1.snapshot_id, "rb1").unwrap();
+        assert!(!back.already_done);
+        assert_eq!(back.rows, 2);
+        assert!(back.snapshot_id > r4.snapshot_id);
+        assert_eq!(inspect(&config, "default", "people", &[]).unwrap().rows, 2);
+        let again = rollback(&config, "default", "people", r1.snapshot_id, "rb1").unwrap();
+        assert!(again.already_done);
+        assert_eq!(again.snapshot_id, back.snapshot_id);
+        // And a rollback can be undone by rolling back to the snapshot before it.
+        let undo = rollback(&config, "default", "people", r4.snapshot_id, "rb2").unwrap();
+        assert_eq!(undo.rows, 4);
+        assert!(matches!(
+            rollback(&config, "default", "people", 999_999, "rb3")
+                .unwrap_err()
+                .downcast_ref::<RollbackRefused>(),
+            Some(RollbackRefused::NoSnapshot(999_999))
+        ));
         // Data files are Parquet under the data path, not inside the catalog.
         let files = walk(&dir.path().join("data"));
         assert!(files.iter().any(|f| f.ends_with(".parquet")), "{files:?}");

@@ -41,6 +41,10 @@ pub struct Settings {
     /// on purpose. Never turn on in production.
     pub test_faults: bool,
     pub tenancy: Tenancy,
+    /// `METRICS_TOKEN`: turns on `GET /metrics` on the public port, for a
+    /// scraper that sends it as a bearer token. Without it the route answers
+    /// 404; use `METRICS_ADDR` for a private metrics port instead.
+    pub metrics_token: Option<String>,
 }
 
 impl Settings {
@@ -67,6 +71,7 @@ impl Settings {
             trust_proxy_headers: env_flag("TRUST_PROXY_HEADERS", false),
             test_faults: env_flag("CDQ_ENABLE_TEST_FAULTS", false),
             tenancy: Tenancy::from_env()?,
+            metrics_token: env_opt("METRICS_TOKEN"),
         })
     }
 }

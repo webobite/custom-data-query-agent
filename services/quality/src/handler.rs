@@ -154,6 +154,7 @@ impl Handler for StagedHandler {
                     reason,
                     rows_read,
                     rows_rejected,
+                    false,
                 )
                 .await?;
             }
@@ -162,9 +163,12 @@ impl Handler for StagedHandler {
 
         match &verdict {
             Verdict::Passed(_) => {
+                metrics::counter!("cdq_rows_rejected_total")
+                    .increment(u64::try_from(rows_rejected).unwrap_or(0));
                 tracing::info!(run_id = %event.run_id, rows_passed, rows_rejected, "batch passed");
             }
             Verdict::Failed { reason, .. } => {
+                metrics::counter!("cdq_runs_failed_total", "stage" => "quality").increment(1);
                 tracing::warn!(run_id = %event.run_id, %reason, "batch failed checks");
                 // Nothing goes on to the lake; drop the staged files.
                 let _ = self
@@ -194,6 +198,7 @@ impl Handler for StagedHandler {
                 ),
                 event.rows_read,
                 0,
+                true,
             )
             .await?;
         }

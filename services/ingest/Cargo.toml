@@ -23,6 +23,7 @@ cdq-connectors.workspace = true
 cdq-contracts.workspace = true
 cdq-outbox.workspace = true
 cdq-storage.workspace = true
+metrics.workspace = true
 prost.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
