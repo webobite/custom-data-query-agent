@@ -14,7 +14,7 @@
 //! callers get the `read` scope only.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use argon2::Argon2;
@@ -28,7 +28,10 @@ use sqlx::PgPool;
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
+use crate::limits::Limiter;
+use crate::oidc::{Oidc, looks_like_jwt};
 use crate::settings::Settings;
+use cdq_common::TenancyMode;
 
 const KEY_PREFIX: &str = "cdq_";
 const KEY_ID_HEX: usize = 12;
@@ -40,29 +43,66 @@ pub struct Authenticator {
     legacy: Option<(Vec<u8>, Vec<Scope>)>,
     pool: Option<PgPool>,
     default_tenant: String,
+    tenancy: TenancyMode,
     cache: Mutex<HashMap<[u8; 32], (AuthContext, Instant)>>,
+    /// Sign-in tokens from an OpenID Connect provider (Phase 5).
+    pub(crate) oidc: Option<Arc<Oidc>>,
+    /// A limit on all of one tenant's requests together (Phase 5).
+    tenant_limiter: Option<Limiter>,
 }
 
 impl Authenticator {
-    pub fn new(settings: &Settings, pool: Option<PgPool>) -> Self {
-        Self {
+    pub fn new(settings: &Settings, pool: Option<PgPool>) -> anyhow::Result<Self> {
+        let oidc = settings
+            .oidc
+            .clone()
+            .map(Oidc::new)
+            .transpose()?
+            .map(Arc::new);
+        let tenant_limiter = (settings.tenant_rate_per_minute > 0).then(|| {
+            Limiter::new(
+                settings.tenant_rate_per_minute,
+                settings.tenant_rate_burst,
+                false,
+            )
+        });
+        Ok(Self {
             legacy: settings
                 .legacy_api_key
                 .as_ref()
                 .map(|k| (k.as_bytes().to_vec(), settings.legacy_scopes.clone())),
             pool,
             default_tenant: settings.tenancy.default_tenant.clone(),
+            tenancy: settings.tenancy.mode,
             cache: Mutex::new(HashMap::new()),
+            oidc,
+            tenant_limiter,
+        })
+    }
+
+    /// Forgets idle tenant buckets. Called on a timer.
+    pub fn sweep(&self) {
+        if let Some(l) = &self.tenant_limiter {
+            l.sweep();
         }
     }
 
     /// True when every request to a protected route must carry a key.
     pub fn keys_required(&self) -> bool {
-        self.legacy.is_some() || self.pool.is_some()
+        self.legacy.is_some() || self.pool.is_some() || self.oidc.is_some()
     }
 
-    /// Finds the caller for a request, from `X-API-Key` or a bearer token.
+    /// Finds the caller for a request, from `X-API-Key` or a bearer token,
+    /// then counts the request against the caller's tenant.
     pub async fn authenticate(&self, headers: &HeaderMap) -> Result<AuthContext, ApiError> {
+        let ctx = self.identify(headers).await?;
+        if let Some(limiter) = &self.tenant_limiter {
+            limiter.check(&format!("tenant:{}", ctx.tenant_id))?;
+        }
+        Ok(ctx)
+    }
+
+    async fn identify(&self, headers: &HeaderMap) -> Result<AuthContext, ApiError> {
         let presented = presented_key(headers);
         if !self.keys_required() {
             return Ok(AuthContext {
@@ -72,6 +112,12 @@ impl Authenticator {
             });
         }
         let key = presented.ok_or(ApiError::Unauthorized)?;
+
+        if let Some(oidc) = &self.oidc
+            && looks_like_jwt(key)
+        {
+            return oidc.verify(key, self.tenancy, &self.default_tenant).await;
+        }
 
         if let Some((expected, scopes)) = &self.legacy
             && bool::from(key.as_bytes().ct_eq(expected))

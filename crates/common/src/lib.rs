@@ -3,6 +3,7 @@
 pub mod config;
 pub mod db;
 pub mod faults;
+pub mod grpc;
 pub mod internal_auth;
 pub mod pipeline;
 pub mod shutdown;

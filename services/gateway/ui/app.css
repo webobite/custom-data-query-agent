@@ -1,0 +1,29 @@
+:root { color-scheme: light dark; --line: #8884; --muted: #888; --ok: #2a7; --warn: #c80; --bad: #c33; }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; }
+header { display: flex; gap: 1rem; align-items: center; padding: .75rem 1.25rem; border-bottom: 1px solid var(--line); }
+header h1 { font-size: 1.1rem; margin: 0; flex: 0 0 auto; }
+#who { flex: 1; }
+main { max-width: 64rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; }
+.muted { color: var(--muted); }
+.bar { display: flex; gap: .5rem; align-items: center; margin-bottom: .75rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: #8881; }
+input, select, button { font: inherit; padding: .3rem .6rem; }
+#key { width: 24rem; max-width: 100%; }
+#error { color: var(--bad); }
+.state { font-weight: 600; }
+.state.applied { color: var(--ok); }
+.state.rejected, .state.failed { color: var(--bad); }
+.state.awaiting_approval, .state.handed_over { color: var(--warn); }
+ol.chain { list-style: none; padding: 0; margin: 0; border-left: 2px solid var(--line); }
+ol.chain > li { position: relative; padding: .25rem 0 1rem 1.25rem; }
+ol.chain > li::before { content: ""; position: absolute; left: -7px; top: .65rem; width: 12px; height: 12px; border-radius: 50%; background: Canvas; border: 2px solid var(--muted); }
+ol.chain h3 { font-size: 1rem; margin: 0 0 .25rem; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: .15rem 1rem; margin: .25rem 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; }
+pre { margin: .25rem 0; padding: .5rem; background: #8881; overflow-x: auto; font-size: 13px; }
+code { font-size: 13px; }

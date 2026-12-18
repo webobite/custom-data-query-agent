@@ -57,6 +57,7 @@ jobs:
           - cdq-ask
           - cdq-agents
           - cdq-cli
+          - cdq-loadtest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -116,6 +117,64 @@ jobs:
           LAKE_EXTENSION_DIR: ${{ runner.temp }}/duckdb-extensions
           LOG_LEVEL: warn
         run: e2e/run.sh
+
+  loadtest:
+    name: Load test at the stage 1 target (Phase 5 gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: loadtest
+      - name: Start Postgres
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_USER=cdq -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=cdq postgres:16-alpine
+          for i in $(seq 1 30); do docker exec pg pg_isready -U cdq -d cdq && break; sleep 1; done
+      - name: Gateway x2, query x2, ask x1 at 50 requests a second
+        env:
+          DATABASE_URL: postgres://cdq:ci@127.0.0.1:5432/cdq
+          DURATION: "90"
+          REPORT: ${{ runner.temp }}/loadtest-report.json
+        run: loadtest/run-stage1.sh
+      - name: Report
+        if: always()
+        run: cat "${{ runner.temp }}/loadtest-report.json" || true
+
+  deploy-files:
+    name: Deploy files and web UI (render and check)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Render the Kubernetes stage 1 overlay
+        run: |
+          kubectl kustomize deploy/k8s/overlays/stage1 > stage1.yaml
+          for kind in Namespace ConfigMap Deployment Service ScaledObject NetworkPolicy PodDisruptionBudget Ingress; do
+            grep -q "^kind: $kind$" stage1.yaml || { echo "missing $kind"; exit 1; }
+          done
+          test "$(grep -c '^kind: Deployment$' stage1.yaml)" = 8
+          # Every container runs as non-root with a read-only root filesystem.
+          test "$(grep -c 'readOnlyRootFilesystem: true' stage1.yaml)" = 8
+          test "$(grep -c 'runAsNonRoot: true' stage1.yaml)" = 8
+      - name: Check the Render Blueprint and the Keycloak realm parse
+        run: |
+          python3 -c "import yaml,sys; d=yaml.safe_load(open('deploy/render/render.stage1.yaml')); print(len(d['services']), 'services')"
+          python3 -c "import json; json.load(open('deploy/keycloak/cdq-realm.json'))"
+      - name: Check docker compose, with and without the sign-in profile
+        env:
+          INTERNAL_TOKEN_SECRET: ci-only
+        run: |
+          docker compose config -q
+          docker compose --profile oidc config -q
+      - name: Check the web UI's script parses
+        run: node --check services/gateway/ui/app.js
 
   attacks:
     # Phase 3's gate: every question in security/ask-attacks.json (writes,

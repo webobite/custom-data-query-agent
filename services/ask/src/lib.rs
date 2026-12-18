@@ -27,7 +27,7 @@ use cdq_contracts::query::v1 as qpb;
 use cdq_contracts::query::v1::query_service_client::QueryServiceClient;
 use cdq_sqlguard::{Policy, Reason, Refusal};
 use prost::Message;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tonic::{Code, Request, Response, Status};
 
 pub use model::{Api, HttpModel, Model, ModelError, NoModel};
@@ -169,7 +169,15 @@ impl AskGrpc {
         }
         let today = chrono::Utc::now().date_naive();
         let (system, user) = prompt::build(&described.tables, described.max_rows, question, today);
-        let reply = self.model.complete(&system, &user).await.map_err(|e| {
+        // The model wait is the ask service's scaling signal: copies are added
+        // when questions queue on a slow model, not when CPU is busy.
+        let waited = std::time::Instant::now();
+        metrics::gauge!("cdq_ask_model_inflight").increment(1.0);
+        let reply = self.model.complete(&system, &user).await;
+        metrics::gauge!("cdq_ask_model_inflight").decrement(1.0);
+        metrics::histogram!("cdq_ask_model_wait_seconds", "outcome" => if reply.is_ok() { "ok" } else { "error" })
+            .record(waited.elapsed().as_secs_f64());
+        let reply = reply.map_err(|e| {
             tracing::warn!(error = %e, model = %self.model.label(), "model call failed");
             match e {
                 ModelError::Disabled => Status::unavailable(
@@ -308,13 +316,10 @@ impl AskService for AskGrpc {
     }
 }
 
-/// Opens a lazy channel to the query service.
+/// Opens a lazy channel to the query service, spread over every copy of it
+/// (see [`cdq_common::grpc`]).
 pub fn query_client(url: &str, timeout_ms: u64) -> anyhow::Result<QueryServiceClient<Channel>> {
-    let channel = Endpoint::from_shared(url.to_string())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_millis(timeout_ms.max(1)))
-        .tcp_nodelay(true)
-        .connect_lazy();
+    let channel = cdq_common::grpc::client_channel(url, timeout_ms.max(1))?;
     Ok(QueryServiceClient::new(channel))
 }
 

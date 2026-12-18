@@ -8,10 +8,12 @@ mod auth;
 mod error;
 mod limits;
 mod model;
+mod oidc;
 mod pipelines;
 mod repairs;
 mod routes;
 pub mod settings;
+mod ui;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -20,6 +22,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use cdq_common::AuthContext;
 use cdq_common::internal_auth::InternalKey;
 use cdq_contracts::agents::v1::agents_service_client::AgentsServiceClient;
@@ -29,13 +32,14 @@ use cdq_contracts::quality::v1::quality_service_client::QualityServiceClient;
 use cdq_contracts::query::v1::query_service_client::QueryServiceClient;
 use http::{HeaderName, HeaderValue, Method};
 use sqlx::PgPool;
-use tonic::transport::{Channel, Endpoint};
+use tonic::transport::Channel;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer};
 use tower_http::trace::TraceLayer;
 
 pub use auth::{NewKey, generate_key, split_key};
+pub use oidc::OidcSettings;
 pub use settings::Settings;
 
 use auth::Authenticator;
@@ -131,12 +135,10 @@ impl AppState {
     }
 }
 
+/// A channel to a service, spread over every copy of it (see
+/// [`cdq_common::grpc`]).
 fn channel(url: &str, timeout_ms: u64) -> anyhow::Result<Channel> {
-    Ok(Endpoint::from_shared(url.to_string())?
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_millis(timeout_ms))
-        .tcp_nodelay(true)
-        .connect_lazy())
+    cdq_common::grpc::client_channel(url, timeout_ms)
 }
 
 /// Opens the database (when set) and the service connections.
@@ -177,7 +179,7 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         .map(|url| channel(url, settings.grpc_timeout_ms).map(AgentsServiceClient::new))
         .transpose()?;
 
-    let auth = Authenticator::new(&settings, pool.clone());
+    let auth = Authenticator::new(&settings, pool.clone())?;
     if !auth.keys_required() {
         tracing::warn!(
             "API_KEY and DATABASE_URL are not set: /query is open to anyone who can reach this server"
@@ -213,7 +215,18 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
 
 pub fn router(state: Arc<AppState>) -> Router {
     let x_request_id = HeaderName::from_static("x-request-id");
+    let ui_routes = if state.settings.ui_enabled {
+        Router::new()
+            .route("/ui", get(ui::redirect))
+            .route("/ui/", get(ui::index))
+            .route("/ui/app.js", get(ui::app_js))
+            .route("/ui/app.css", get(ui::app_css))
+            .route("/ui/config.json", get(ui::config))
+    } else {
+        Router::new()
+    };
     let mut app = Router::new()
+        .merge(ui_routes)
         .route("/", get(routes::root))
         .route("/health", get(routes::health))
         .route("/ready", get(routes::ready))
@@ -347,9 +360,17 @@ pub async fn serve(
             tick.tick().await;
             sweeper.limiter.sweep();
             sweeper.ask_limiter.sweep();
+            sweeper.auth.sweep();
         }
     });
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    // Without TCP_NODELAY a response written in two parts can wait for the
+    // client's delayed ACK (about 40 ms). The gRPC clients already set it.
+    let listener = listener.tap_io(|tcp| {
+        if let Err(err) = tcp.set_nodelay(true) {
+            tracing::debug!(error = %err, "could not set TCP_NODELAY");
+        }
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;

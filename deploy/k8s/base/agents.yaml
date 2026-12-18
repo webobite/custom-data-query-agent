@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agents
+  labels: { app.kubernetes.io/name: agents, app.kubernetes.io/part-of: cdq }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: agents }
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: /metrics
+      labels: { app.kubernetes.io/name: agents, app.kubernetes.io/part-of: cdq }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: agents }
+      containers:
+        - name: agents
+          image: cdq-agents
+          envFrom:
+            - configMapRef: { name: cdq-config }
+          env:
+            - { name: AGENTS_GRPC_ADDR, value: "0.0.0.0:50056" }
+            - { name: METRICS_ADDR, value: "0.0.0.0:9100" }
+            - { name: GATEWAY_URL, value: "http://gateway" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: DATABASE_URL, optional: false } }
+            - name: AGENTS_API_KEY
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: AGENTS_API_KEY, optional: true } }
+            - name: INTERNAL_TOKEN_SECRET
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: INTERNAL_TOKEN_SECRET, optional: false } }
+            - name: NATS_URL
+              valueFrom: { configMapKeyRef: { name: cdq-config, key: NATS_URL } }
+          ports:
+            - { name: grpc, containerPort: 50056 }
+            - { name: metrics, containerPort: 9100 }
+          readinessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
+---
+# Headless: the name resolves to every ready copy, and callers spread their
+# gRPC calls over all of them (crates/common/src/grpc.rs). A normal Service
+# would pin each caller's single HTTP/2 connection to one copy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: agents
+  labels: { app.kubernetes.io/name: agents, app.kubernetes.io/part-of: cdq }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector: { app.kubernetes.io/name: agents }
+  ports:
+    - { name: grpc, port: 50056, targetPort: grpc }
