@@ -6,6 +6,10 @@ members = [
     "crates/outbox",
     "crates/storage",
     "crates/connectors",
+    "crates/sqlguard",
+    "crates/cli",
+    "services/ask",
+    "services/agents",
     "services/ingest",
     "services/quality",
     "services/lakewriter",
@@ -30,6 +34,9 @@ cdq-common = { path = "crates/common" }
 cdq-outbox = { path = "crates/outbox" }
 cdq-storage = { path = "crates/storage" }
 cdq-connectors = { path = "crates/connectors" }
+cdq-sqlguard = { path = "crates/sqlguard" }
+cdq-ask = { path = "services/ask" }
+cdq-agents = { path = "services/agents" }
 cdq-query = { path = "services/query" }
 cdq-catalog = { path = "services/catalog" }
 cdq-gateway = { path = "services/gateway" }
@@ -67,6 +74,10 @@ polars = { version = "=0.55.2", default-features = false, features = ["lazy", "c
 # One API for local files, Amazon S3 (and S3-compatible stores) and Google
 # Cloud Storage.
 object_store = { version = "=0.14.2", default-features = false, features = ["aws", "gcp", "fs"] }
+
+# SQL parsing for the guard on model-written SQL. The same version Polars
+# already brings in, with its tree visitors.
+sqlparser = { version = "0.62.0", features = ["visitor"] }
 
 # Security
 argon2 = "0.6.0"

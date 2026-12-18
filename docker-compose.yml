@@ -62,6 +62,22 @@ services:
       <<: *rust-env
       QUERY_GRPC_ADDR: 0.0.0.0:50051
 
+  ask:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: ask } }
+    environment:
+      <<: *rust-env
+      ASK_GRPC_ADDR: 0.0.0.0:50054
+      QUERY_GRPC_URL: http://query:50051
+      # A model on the host (Ollama by default); "none" turns questions off.
+      ASK_MODEL_PROVIDER: ${ASK_MODEL_PROVIDER:-ollama}
+      ASK_MODEL_URL: ${ASK_MODEL_URL:-http://host.docker.internal:11434}
+      ASK_MODEL: ${ASK_MODEL:-llama3}
+      ASK_MODEL_API_KEY: ${ASK_MODEL_API_KEY:-}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      query: { condition: service_started }
+
   catalog:
     <<: *rust
     build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: catalog } }
@@ -89,6 +105,8 @@ services:
       QUERY_GRPC_URL: http://query:50051
       CATALOG_GRPC_URL: http://catalog:50052
       QUALITY_GRPC_URL: http://quality:50053
+      ASK_GRPC_URL: http://ask:50054
+      AGENTS_GRPC_URL: http://agents:50056
       METRICS_TOKEN: ${METRICS_TOKEN:-}
     ports: ["127.0.0.1:8000:8000"]
     depends_on:
@@ -96,6 +114,24 @@ services:
       query: { condition: service_started }
       catalog: { condition: service_started }
       quality: { condition: service_started }
+      ask: { condition: service_started }
+
+  # Repair agents (Phase 4). They open no incidents until AGENTS_API_KEY is
+  # set to a key made with: cdq-gateway keys create --scopes read,repair
+  agents:
+    <<: *rust
+    build: { context: ., dockerfile: docker/Dockerfile, args: { SERVICE: agents } }
+    environment:
+      <<: *rust-env
+      AGENTS_GRPC_ADDR: 0.0.0.0:50056
+      DATABASE_URL: postgres://cdq:cdq-local-only@postgres:5432/cdq
+      NATS_URL: nats://nats:4222
+      GATEWAY_URL: http://gateway:8000
+      AGENTS_API_KEY: ${AGENTS_API_KEY:-}
+      AGENTS_MODEL_PROVIDER: ${AGENTS_MODEL_PROVIDER:-none}
+    depends_on:
+      postgres: { condition: service_healthy }
+      nats: { condition: service_healthy }
 
   ingest:
     <<: *rust

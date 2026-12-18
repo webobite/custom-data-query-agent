@@ -27,6 +27,7 @@ governor.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
+prost.workspace = true
 prost-types.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -44,6 +45,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+cdq-ask.workspace = true
 cdq-query.workspace = true
 tempfile = "3"
 

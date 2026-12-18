@@ -18,7 +18,7 @@ use cdq_common::config::{env_or, env_parse};
 use cdq_common::internal_auth::InternalKey;
 use cdq_contracts::query::v1::query_service_server::QueryServiceServer;
 
-pub use engine::{Engine, QueryError};
+pub use engine::{Engine, QueryError, SqlAnswer, SqlColumn, SqlTable};
 
 /// The gRPC audience the gateway signs tokens for.
 pub const AUDIENCE: &str = "query";
@@ -35,6 +35,13 @@ pub struct Settings {
     pub threads: u32,
     /// `QUERY_TIMEOUT_MS`, the longest one query may run, default 10000.
     pub timeout_ms: u64,
+    /// `QUERY_PERSONAL_COLUMNS`, comma-separated columns that hold personal
+    /// data, default `name`. Checked SQL from a key without the admin scope
+    /// reads them masked.
+    pub personal_columns: Vec<String>,
+    /// `QUERY_SQL_MAX_ROWS`, the most rows one checked SELECT may return,
+    /// default 1000.
+    pub sql_max_rows: u64,
 }
 
 impl Settings {
@@ -48,6 +55,13 @@ impl Settings {
             memory_limit_mb: env_parse("QUERY_MEMORY_LIMIT_MB", 512)?,
             threads: env_parse("QUERY_THREADS", 2)?,
             timeout_ms: env_parse("QUERY_TIMEOUT_MS", 10_000)?,
+            personal_columns: env_or("QUERY_PERSONAL_COLUMNS", "name")
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(String::from)
+                .collect(),
+            sql_max_rows: env_parse("QUERY_SQL_MAX_ROWS", 1_000)?,
         })
     }
 }

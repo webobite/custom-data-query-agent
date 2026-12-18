@@ -228,6 +228,197 @@ pub fn snapshot_for_run(conn: &Connection, run_id: &str) -> duckdb::Result<Optio
     .map(Option::flatten)
 }
 
+/// A batch the lake refuses for good, whatever the number of tries.
+#[derive(Debug, thiserror::Error)]
+pub enum Refused {
+    /// Phase 4 guard: a batch column whose type differs from the table's.
+    /// Without it DuckDB would cast on insert, rounding 7.5 into a bigint
+    /// column to 8 without a word.
+    #[error(
+        "column {column:?} arrives as {batch_type} but the table holds it as {table_type}; \
+         change the pipeline's column type back, or move the data to a new table"
+    )]
+    TypeChange {
+        column: String,
+        table_type: String,
+        batch_type: String,
+    },
+}
+
+/// A table's columns and types: now, or at `version` when given. Empty when
+/// the table does not exist (at that version).
+pub fn table_columns(
+    conn: &Connection,
+    tenant: &str,
+    table: &str,
+    version: Option<i64>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let exists: i64 = conn.query_row(
+        "SELECT count(*) FROM duckdb_tables() WHERE database_name = 'lake' \
+         AND schema_name = ? AND table_name = ?",
+        params![tenant, table],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        return Ok(Vec::new());
+    }
+    let at = version.map_or(String::new(), |v| format!(" AT (VERSION => {v})"));
+    let sql = format!(
+        "DESCRIBE SELECT * FROM lake.{}.{}{at}",
+        ident(tenant),
+        ident(table)
+    );
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        // The table is newer than the version asked for.
+        Err(_) if version.is_some() => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let columns = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(columns)
+}
+
+/// Refuses a batch whose columns change type against the table's.
+pub fn check_types(table: &[(String, String)], batch: &[(String, String)]) -> Result<(), Refused> {
+    for (name, batch_type) in batch {
+        if let Some((_, table_type)) = table.iter().find(|(n, _)| n == name)
+            && !table_type.eq_ignore_ascii_case(batch_type)
+        {
+            return Err(Refused::TypeChange {
+                column: name.clone(),
+                table_type: table_type.clone(),
+                batch_type: batch_type.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Creates `table` if needed, adds new columns and writes `source` into it
+/// by the request's write mode. Returns the rows written.
+fn write_batch(
+    conn: &Connection,
+    table: &str,
+    source: &str,
+    columns: &[(String, String)],
+    req: &CommitRequest,
+) -> anyhow::Result<i64> {
+    let defs: Vec<String> = columns
+        .iter()
+        .map(|(n, t)| format!("{} {t}", ident(n)))
+        .collect();
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table} ({})",
+        defs.join(", ")
+    ))?;
+    // New columns in the file are added; nothing is ever dropped.
+    for (name, ty) in columns {
+        conn.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {} {ty}",
+            ident(name)
+        ))?;
+    }
+    let rows = match req.write_mode {
+        cdq_common::pipeline::WriteMode::Append => conn.execute(
+            &format!("INSERT INTO {table} BY NAME SELECT * FROM {source}"),
+            [],
+        )?,
+        cdq_common::pipeline::WriteMode::Replace => {
+            conn.execute(&format!("DELETE FROM {table}"), [])?;
+            conn.execute(
+                &format!("INSERT INTO {table} BY NAME SELECT * FROM {source}"),
+                [],
+            )?
+        }
+        cdq_common::pipeline::WriteMode::Merge => {
+            anyhow::ensure!(!req.primary_key.is_empty(), "merge needs a primary key");
+            let on: Vec<String> = req
+                .primary_key
+                .iter()
+                .map(|k| format!("t.{0} = s.{0}", ident(k)))
+                .collect();
+            let set: Vec<String> = columns
+                .iter()
+                .filter(|(n, _)| !req.primary_key.contains(n))
+                .map(|(n, _)| format!("{0} = s.{0}", ident(n)))
+                .collect();
+            conn.execute(
+                &format!(
+                    "MERGE INTO {table} AS t USING {source} AS s ON ({}) \
+                     WHEN MATCHED THEN UPDATE SET {} \
+                     WHEN NOT MATCHED THEN INSERT BY NAME",
+                    on.join(" AND "),
+                    set.join(", ")
+                ),
+                [],
+            )?
+        }
+    };
+    Ok(i64::try_from(rows).unwrap_or(i64::MAX))
+}
+
+/// What a trial write did (Phase 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialResult {
+    pub rows_loaded: i64,
+    /// Rows the private copy held afterwards.
+    pub table_rows: i64,
+    /// The snapshot the copy was taken from (0 for an empty start).
+    pub base_snapshot: i64,
+}
+
+/// Tries a batch against a private, in-memory copy of the table at
+/// `base_snapshot` (the last good run's), or at its current version when
+/// that is 0. Nothing in the lake changes: no transaction is opened on it,
+/// no snapshot is made, and the copy goes when the connection closes.
+pub fn trial(
+    config: &LakeConfig,
+    req: &CommitRequest,
+    base_snapshot: i64,
+) -> anyhow::Result<TrialResult> {
+    let conn = open(config)?;
+    let source = format!(
+        "(SELECT *, {} AS _cdq_run_id, now() AS _cdq_loaded_at FROM read_parquet({}))",
+        literal(&req.run_id),
+        literal(&req.parquet_path.to_string_lossy())
+    );
+    let mut stmt = conn.prepare(&format!("DESCRIBE SELECT * FROM {source}"))?;
+    let columns: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    anyhow::ensure!(columns.len() > 2, "the batch has no columns");
+
+    let version = (base_snapshot > 0).then_some(base_snapshot);
+    let existing = table_columns(&conn, &req.tenant, &req.table, version)?;
+    check_types(&existing, &columns)?;
+    let copy = "memory.main.cdq_trial_copy";
+    if existing.is_empty() {
+        let defs: Vec<String> = columns
+            .iter()
+            .map(|(n, t)| format!("{} {t}", ident(n)))
+            .collect();
+        conn.execute_batch(&format!("CREATE TABLE {copy} ({})", defs.join(", ")))?;
+    } else {
+        let at = version.map_or(String::new(), |v| format!(" AT (VERSION => {v})"));
+        conn.execute_batch(&format!(
+            "CREATE TABLE {copy} AS SELECT * FROM lake.{}.{}{at}",
+            ident(&req.tenant),
+            ident(&req.table)
+        ))?;
+    }
+    let rows_loaded = write_batch(&conn, copy, &source, &columns, req)?;
+    let table_rows: i64 =
+        conn.query_row(&format!("SELECT count(*) FROM {copy}"), [], |r| r.get(0))?;
+    Ok(TrialResult {
+        rows_loaded,
+        table_rows,
+        base_snapshot,
+    })
+}
+
 /// Writes one batch as one snapshot, or does nothing if the run was already
 /// committed.
 pub fn commit(config: &LakeConfig, req: &CommitRequest) -> anyhow::Result<CommitResult> {
@@ -266,66 +457,21 @@ pub fn commit(config: &LakeConfig, req: &CommitRequest) -> anyhow::Result<Commit
     drop(stmt);
     anyhow::ensure!(columns.len() > 2, "the batch has no columns");
 
+    let existing = table_columns(&conn, &req.tenant, &req.table, None)?;
+    check_types(&existing, &columns)?;
+
     conn.execute_batch("BEGIN TRANSACTION")?;
     let result = (|| -> anyhow::Result<i64> {
         conn.execute_batch(&format!("CREATE SCHEMA IF NOT EXISTS lake.{schema}"))?;
-        let defs: Vec<String> = columns
-            .iter()
-            .map(|(n, t)| format!("{} {t}", ident(n)))
-            .collect();
-        conn.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS {table} ({})",
-            defs.join(", ")
-        ))?;
-        // New columns in the file are added; nothing is ever dropped.
-        for (name, ty) in &columns {
-            conn.execute_batch(&format!(
-                "ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {} {ty}",
-                ident(name)
-            ))?;
-        }
-        let rows = match req.write_mode {
-            cdq_common::pipeline::WriteMode::Append => conn.execute(
-                &format!("INSERT INTO {table} BY NAME SELECT * FROM {source}"),
-                [],
-            )?,
-            cdq_common::pipeline::WriteMode::Replace => {
-                conn.execute(&format!("DELETE FROM {table}"), [])?;
-                conn.execute(
-                    &format!("INSERT INTO {table} BY NAME SELECT * FROM {source}"),
-                    [],
-                )?
-            }
-            cdq_common::pipeline::WriteMode::Merge => {
-                anyhow::ensure!(!req.primary_key.is_empty(), "merge needs a primary key");
-                let on: Vec<String> = req
-                    .primary_key
-                    .iter()
-                    .map(|k| format!("t.{0} = s.{0}", ident(k)))
-                    .collect();
-                let set: Vec<String> = columns
-                    .iter()
-                    .filter(|(n, _)| !req.primary_key.contains(n))
-                    .map(|(n, _)| format!("{0} = s.{0}", ident(n)))
-                    .collect();
-                conn.execute(
-                    &format!(
-                        "MERGE INTO {table} AS t USING {source} AS s ON ({}) \
-                         WHEN MATCHED THEN UPDATE SET {} \
-                         WHEN NOT MATCHED THEN INSERT BY NAME",
-                        on.join(" AND "),
-                        set.join(", ")
-                    ),
-                    [],
-                )?
-            }
-        };
+        write_batch(&conn, &table, &source, &columns, req)
+    })();
+    let result = result.and_then(|rows| {
         conn.execute(
             "CALL lake.set_commit_message('cdq', ?, extra_info => ?)",
             params![format!("run {}", req.run_id), commit_info(&req.run_id)],
         )?;
-        Ok(i64::try_from(rows).unwrap_or(i64::MAX))
-    })();
+        Ok(rows)
+    });
     let rows_loaded = match result {
         Ok(rows) => {
             conn.execute_batch("COMMIT")?;
@@ -628,6 +774,72 @@ mod tests {
         // Data files are Parquet under the data path, not inside the catalog.
         let files = walk(&dir.path().join("data"));
         assert!(files.iter().any(|f| f.ends_with(".parquet")), "{files:?}");
+    }
+
+    /// Phase 4: a trial writes to a private copy at a snapshot and never
+    /// changes the lake; a batch that changes a column's type is refused.
+    #[test]
+    fn trials_use_a_copy_and_types_are_guarded() {
+        if std::env::var("CDQ_LAKE_TESTS").is_err() {
+            eprintln!("skipped: set CDQ_LAKE_TESTS=1 (and LAKE_EXTENSION_DIR if offline)");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = LakeConfig {
+            catalog: CatalogLocation::File(dir.path().join("meta/catalog.ducklake")),
+            data_path: format!("{}/data/", dir.path().display()),
+            extension_dir: std::env::var("LAKE_EXTENSION_DIR").ok(),
+        };
+        let write = |name: &str, csv: &str| {
+            let p = dir.path().join(name);
+            let conn = Connection::open_in_memory().unwrap();
+            let src = dir.path().join(format!("{name}.csv"));
+            std::fs::write(&src, csv).unwrap();
+            conn.execute_batch(&format!(
+                "COPY (SELECT * FROM read_csv({})) TO {} (FORMAT parquet)",
+                literal(&src.to_string_lossy()),
+                literal(&p.to_string_lossy())
+            ))
+            .unwrap();
+            p
+        };
+        let good = write("good.parquet", "id,hours\n1,8\n2,6\n");
+        let more = write("more.parquet", "id,hours\n3,7\n4,5\n");
+        let decimals = write("decimals.parquet", "id,hours\n5,7.5\n");
+        let req = |run: &str, path: &PathBuf| CommitRequest {
+            tenant: "default".into(),
+            table: "shifts".into(),
+            write_mode: WriteMode::Append,
+            primary_key: vec![],
+            parquet_path: path.clone(),
+            run_id: run.into(),
+        };
+        let first = commit(&config, &req("r1", &good)).unwrap();
+        let snapshots = |config: &LakeConfig| {
+            open(config)
+                .unwrap()
+                .query_row("SELECT count(*) FROM lake.snapshots()", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+        };
+        let before = snapshots(&config);
+
+        let t = trial(&config, &req("t1", &more), first.snapshot_id).unwrap();
+        assert_eq!(t.rows_loaded, 2);
+        assert_eq!(t.table_rows, 4);
+        assert_eq!(snapshots(&config), before, "a trial makes no snapshot");
+        assert_eq!(inspect(&config, "default", "shifts", &[]).unwrap().rows, 2);
+
+        let refused = trial(&config, &req("t2", &decimals), first.snapshot_id).unwrap_err();
+        assert!(matches!(
+            refused.downcast_ref::<Refused>(),
+            Some(Refused::TypeChange { column, .. }) if column == "hours"
+        ));
+        let refused = commit(&config, &req("r2", &decimals)).unwrap_err();
+        assert!(refused.downcast_ref::<Refused>().is_some());
+        assert_eq!(snapshots(&config), before);
+        assert_eq!(inspect(&config, "default", "shifts", &[]).unwrap().rows, 2);
     }
 
     fn walk(dir: &Path) -> Vec<String> {

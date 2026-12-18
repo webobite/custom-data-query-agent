@@ -71,6 +71,10 @@ pub struct CreatePipeline {
     /// time).
     pub max_retries: Option<i32>,
     pub retry_delay_secs: Option<i32>,
+    /// Phase 4: source column to table column, renamed before the checks,
+    /// for example `{"Hours Worked": "hours"}`.
+    #[serde(default)]
+    pub column_map: serde_json::Map<String, Value>,
 }
 
 /// The optional body of `POST /v1/pipelines/{id}/runs`.
@@ -111,6 +115,8 @@ impl CreatePipeline {
             max_reject_fraction: self.max_reject_fraction,
             max_retries: self.max_retries,
             retry_delay_secs: self.retry_delay_secs,
+            column_map_json: (!self.column_map.is_empty())
+                .then(|| Value::Object(self.column_map).to_string()),
         }
     }
 }
@@ -182,6 +188,7 @@ pub fn pipeline_json(p: &pb::Pipeline) -> Value {
         "last_run": p.last_run.as_ref().map(run_json),
         "version": p.version,
         "created_at": time(p.created_at.as_ref()),
+        "column_map": serde_json::from_str::<Value>(&p.column_map_json).unwrap_or(json!({})),
     })
 }
 
@@ -207,6 +214,9 @@ pub fn run_json(r: &pb::Run) -> Value {
         "cursor_end": r.cursor_end,
         "backfill_from": r.backfill_from,
         "backfill_to": r.backfill_to,
+        "pipeline_version": r.pipeline_version,
+        "trial_base_snapshot": r.trial_base_snapshot,
+        "table_rows": r.table_rows,
     })
 }
 
@@ -266,5 +276,70 @@ pub fn reject_json(r: &cdq_contracts::quality::v1::Reject) -> Value {
         "failed_checks": r.failed_checks,
         "row": serde_json::from_str::<Value>(&r.row_json).unwrap_or(Value::Null),
         "rejected_at": time(r.rejected_at.as_ref()),
+    })
+}
+
+/// A config change as JSON (Phase 4): the whole proposed config. A missing
+/// `max_reject_fraction` keeps the pipeline's.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigChange {
+    #[serde(default)]
+    pub columns: serde_json::Map<String, Value>,
+    #[serde(default)]
+    pub checks: Vec<Value>,
+    pub max_reject_fraction: Option<f64>,
+    #[serde(default)]
+    pub column_map: serde_json::Map<String, Value>,
+}
+
+impl ConfigChange {
+    pub fn into_proto(self) -> cdq_contracts::events::v1::PipelineConfigChange {
+        cdq_contracts::events::v1::PipelineConfigChange {
+            columns_json: Value::Object(self.columns).to_string(),
+            checks_json: Value::Array(self.checks).to_string(),
+            max_reject_fraction: self.max_reject_fraction,
+            column_map_json: Value::Object(self.column_map).to_string(),
+        }
+    }
+}
+
+/// The body of `POST /v1/pipelines/{id}/trials`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartTrial {
+    /// The failed (or degraded) run to try again with the change.
+    pub base_run_id: String,
+    pub change: ConfigChange,
+}
+
+pub fn batch_result_json(b: &cdq_contracts::quality::v1::BatchResult) -> Value {
+    let checks: Vec<Value> = b
+        .checks
+        .iter()
+        .map(|c| json!({ "check": c.check, "failed_rows": c.failed_rows }))
+        .collect();
+    json!({
+        "run_id": b.run_id,
+        "table": b.table,
+        "rows_read": b.rows_read,
+        "rows_passed": b.rows_passed,
+        "rows_rejected": b.rows_rejected,
+        "passed": b.passed,
+        "reason": b.reason,
+        "checks": checks,
+        "columns_seen": b.columns_seen,
+        "checked_at": time(b.checked_at.as_ref()),
+    })
+}
+
+pub fn version_json(v: &pb::PipelineVersion) -> Value {
+    json!({
+        "version": v.version,
+        "config": serde_json::from_str::<Value>(&v.config_json).unwrap_or(Value::Null),
+        "changed_by": v.changed_by,
+        "reason": v.reason,
+        "incident_id": v.incident_id,
+        "created_at": time(v.created_at.as_ref()),
     })
 }

@@ -320,9 +320,47 @@ pub fn staging_key(tenant: &str, run_id: &str, name: &str) -> String {
     format!("{}/{name}", staging_prefix(tenant, run_id))
 }
 
+/// Where a trial run's files go (Phase 4): `<tenant>/trials/<run>`, apart
+/// from live staging, so a trial can never be mistaken for a live batch and
+/// cleaning up trials touches nothing else.
+pub fn trial_prefix(tenant: &str, run_id: &str) -> String {
+    format!("{tenant}/trials/{run_id}")
+}
+
+/// The prefix for a run of `run_kind`: trials under [`trial_prefix`],
+/// every other run under [`staging_prefix`].
+pub fn batch_prefix(tenant: &str, run_id: &str, run_kind: &str) -> String {
+    if run_kind == "trial" {
+        trial_prefix(tenant, run_id)
+    } else {
+        staging_prefix(tenant, run_id)
+    }
+}
+
+/// One file of a run of `run_kind`, under [`batch_prefix`].
+pub fn batch_key(tenant: &str, run_id: &str, run_kind: &str, name: &str) -> String {
+    format!("{}/{name}", batch_prefix(tenant, run_id, run_kind))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trials_stage_apart_from_live_runs() {
+        assert_eq!(
+            batch_key("acme", "r1", "manual", "raw.parquet"),
+            "acme/staging/r1/raw.parquet"
+        );
+        assert_eq!(
+            batch_key("acme", "r1", "trial", "raw.parquet"),
+            "acme/trials/r1/raw.parquet"
+        );
+        assert_eq!(
+            batch_prefix("acme", "r1", "repair"),
+            staging_prefix("acme", "r1")
+        );
+    }
 
     #[test]
     fn parses_locations() {

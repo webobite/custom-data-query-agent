@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+// The agents service (Phase 4): repair agents for failed or degraded runs.
+//
+// It hears run.failed and checks.degraded, opens one incident per failed
+// run, and walks it through triage, investigation, a proposed fix, a trial
+// of that fix on a copy of the table and a review. Every claim an agent
+// makes is written to an append-only evidence ledger with the ids of what
+// backs it; a claim with no evidence ids is refused. A fix is a new
+// pipeline config version, never a write to data, and it reaches the live
+// pipeline only after a person approves it (or a tenant's setting lets a
+// listed low-risk kind of fix apply by itself). Only the gateway calls this
+// service, with a signed internal token; approving, rejecting and changing
+// settings need the admin scope.
+package cdq.agents.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service AgentsService {
+  rpc ListIncidents(ListIncidentsRequest) returns (ListIncidentsResponse);
+  rpc GetIncident(GetIncidentRequest) returns (Incident);
+  rpc ApproveFix(ApproveFixRequest) returns (Incident);
+  rpc RejectFix(RejectFixRequest) returns (Incident);
+  rpc GetSettings(GetSettingsRequest) returns (AgentSettings);
+  rpc UpdateSettings(UpdateSettingsRequest) returns (AgentSettings);
+}
+
+message ListIncidentsRequest {
+  // Filter by state; empty for all.
+  string state = 1;
+  string pipeline_id = 2;
+  uint32 limit = 3;
+}
+
+message ListIncidentsResponse {
+  repeated Incident incidents = 1;
+}
+
+message GetIncidentRequest {
+  string incident_id = 1;
+}
+
+message Evidence {
+  int64 seq = 1;
+  // triage, investigator, fixer, reviewer or system.
+  string agent = 2;
+  string claim = 3;
+  // Ids of what backs the claim, each prefixed with its kind, for example
+  // run:<uuid>, check:<run uuid>/not_null:email, schema:<run uuid>,
+  // snapshot:<n>, sample:<run uuid>/<row key>, log:<trace id>.
+  repeated string evidence_ids = 4;
+  // The gateway calls the agent made, as METHOD path.
+  repeated string tool_calls = 5;
+  // The model that helped, or "rules" when none did.
+  string model = 6;
+  string prompt_version = 7;
+  double confidence = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message ProposedFix {
+  // column_map, column_type, reject_threshold.
+  string kind = 1;
+  string summary = 2;
+  // The config change as JSON (a cdq.events.v1.PipelineConfigChange).
+  string change_json = 3;
+  int32 base_version = 4;
+  string trial_run_id = 5;
+  // pending, passed or failed.
+  string trial_state = 6;
+  optional string trial_reason = 7;
+}
+
+message Incident {
+  string id = 1;
+  string pipeline_id = 2;
+  string run_id = 3;
+  // run.failed or checks.degraded.
+  string trigger = 4;
+  // open, triaged, investigated, trial_running, awaiting_approval, approved,
+  // applied, handed_over or rejected.
+  string state = 5;
+  // low, medium or high.
+  string severity = 6;
+  // renamed_column, type_change, bad_file, expired_credential,
+  // too_strict_check or unknown.
+  string cause = 7;
+  string summary = 8;
+  // Why the agents handed the incident to a person, when they did.
+  optional string handover_reason = 9;
+  optional ProposedFix fix = 10;
+  repeated Evidence evidence = 11;
+  int32 model_calls = 12;
+  int32 trial_runs = 13;
+  optional string decided_by = 14;
+  optional string applied_version = 15;
+  optional string repair_run_id = 16;
+  google.protobuf.Timestamp created_at = 17;
+  google.protobuf.Timestamp updated_at = 18;
+}
+
+message ApproveFixRequest {
+  string incident_id = 1;
+  string approved_by = 2;
+  // Run the pipeline again once the fix is applied. Defaults to true in the
+  // gateway.
+  bool rerun = 3;
+}
+
+message RejectFixRequest {
+  string incident_id = 1;
+  string rejected_by = 2;
+  string reason = 3;
+}
+
+message GetSettingsRequest {}
+
+message AgentSettings {
+  // Kinds of fix that apply without a person once their trial and review
+  // pass. Only column_map and reject_threshold may be listed.
+  repeated string auto_apply = 1;
+  int32 max_model_calls_per_incident = 2;
+  int32 max_tokens_per_incident = 3;
+  int32 max_trials_per_incident = 4;
+  int32 max_incidents_per_day = 5;
+  int32 max_trials_per_day = 6;
+}
+
+message UpdateSettingsRequest {
+  AgentSettings settings = 1;
+  string updated_by = 2;
+}

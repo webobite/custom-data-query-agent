@@ -30,5 +30,17 @@ pub mod quality {
     }
 }
 
+pub mod ask {
+    pub mod v1 {
+        tonic::include_proto!("cdq.ask.v1");
+    }
+}
+
+pub mod agents {
+    pub mod v1 {
+        tonic::include_proto!("cdq.agents.v1");
+    }
+}
+
 pub use prost;
 pub use prost_types;

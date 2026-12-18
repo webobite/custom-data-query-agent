@@ -10,6 +10,11 @@
 //! cursor, a failed run raises an alert and (when the failure may pass and
 //! the pipeline allows it) gets a retry time, and a committed run that
 //! rejected too many rows raises an alert.
+//!
+//! Phase 4: a trial run (a repair agent's try of a fix on a private copy)
+//! moves through the same statuses, but never moves a cursor, raises no
+//! alert and is never retried. Its "commit" wrote only to the copy, so it
+//! records the copy's row count and no snapshot.
 
 use cdq_contracts::events::v1 as ev;
 use cdq_outbox::consumer::{Delivery, Handler};
@@ -48,7 +53,7 @@ async fn advance_cursor(tx: &mut Transaction<'_, Postgres>, run_id: Uuid) -> sql
     sqlx::query(
         "UPDATE pipelines p SET cursor_value = r.cursor_end FROM runs r \
          WHERE r.id = $1 AND p.id = r.pipeline_id AND p.tenant_id = r.tenant_id \
-         AND r.status = 'committed' AND r.kind <> 'backfill' \
+         AND r.status = 'committed' AND r.kind NOT IN ('backfill', 'trial') \
          AND p.cursor_column IS NOT NULL \
          AND r.cursor_end IS NOT NULL AND r.cursor_end <> '' \
          AND p.cursor_value IS NOT DISTINCT FROM r.cursor_start",
@@ -134,10 +139,27 @@ impl Handler for ProgressHandler {
                     return Ok(());
                 }
                 let run_id = Uuid::parse_str(&e.run_id)?;
+                if e.trial {
+                    sqlx::query(
+                        "UPDATE runs SET status = 'committed', rows_loaded = $3, table_rows = $4, \
+                         finished_at = now(), started_at = COALESCE(started_at, now()) \
+                         WHERE id = $1 AND tenant_id = $2 AND kind = 'trial' \
+                         AND status IN ('requested', 'staged', 'checked')",
+                    )
+                    .bind(run_id)
+                    .bind(&tenant)
+                    .bind(e.rows_loaded)
+                    .bind(e.table_rows)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    return Ok(());
+                }
                 let committed = sqlx::query(
                     "UPDATE runs SET status = 'committed', rows_loaded = $3, snapshot_id = $4, \
                      finished_at = now(), started_at = COALESCE(started_at, now()), retry_at = NULL \
                      WHERE id = $1 AND tenant_id = $2 AND status IN ('requested', 'staged', 'checked') \
+                     AND kind <> 'trial' \
                      RETURNING pipeline_id, rows_read, rows_rejected",
                 )
                 .bind(run_id)
@@ -179,7 +201,7 @@ impl Handler for ProgressHandler {
                      rows_read = GREATEST(rows_read, $5), rows_rejected = $6, finished_at = now(), \
                      retryable = $7 \
                      WHERE id = $1 AND tenant_id = $2 AND status NOT IN ('committed', 'failed') \
-                     RETURNING pipeline_id, attempt",
+                     RETURNING pipeline_id, attempt, kind",
                 )
                 .bind(run_id)
                 .bind(&tenant)
@@ -190,7 +212,11 @@ impl Handler for ProgressHandler {
                 .bind(e.retryable)
                 .fetch_optional(&mut *tx)
                 .await?;
-                if let Some(row) = failed {
+                if let Some(row) = failed.filter(|r| {
+                    // A failed trial only tells the agents their fix did not
+                    // hold; it is not a pipeline failure.
+                    r.try_get::<String, _>("kind").is_ok_and(|k| k != "trial")
+                }) {
                     let pipeline_id: Uuid = row.try_get("pipeline_id")?;
                     let attempt: i32 = row.try_get("attempt")?;
                     on_run_failed(

@@ -355,3 +355,69 @@ mod tests {
         assert!(parse("{not json").is_err());
     }
 }
+
+/// The longest question, in characters.
+pub const MAX_QUESTION: usize = 500;
+/// The longest SQL, in characters.
+pub const MAX_SQL: usize = 4_000;
+
+/// The body of `POST /v1/ask`: a question, or SQL (such as the SQL an
+/// earlier answer returned, to page through it).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskRequest {
+    pub question: Option<String>,
+    pub sql: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+}
+
+impl AskRequest {
+    pub fn into_proto(self) -> Result<cdq_contracts::ask::v1::AskRequest, Vec<FieldError>> {
+        let mut errors = Vec::new();
+        if !(1..=MAX_LIMIT).contains(&self.limit) {
+            errors.push(FieldError::new(
+                &["limit"],
+                format!("Input should be between 1 and {MAX_LIMIT}"),
+            ));
+        }
+        if !(0..=MAX_OFFSET).contains(&self.offset) {
+            errors.push(FieldError::new(
+                &["offset"],
+                format!("Input should be between 0 and {MAX_OFFSET}"),
+            ));
+        }
+        let question = self.question.map(|q| q.trim().to_string());
+        let sql = self.sql.map(|s| s.trim().to_string());
+        match (&question, &sql) {
+            (Some(q), None) => {
+                if q.is_empty() || q.chars().count() > MAX_QUESTION {
+                    errors.push(FieldError::new(
+                        &["question"],
+                        format!("Ask a question of 1 to {MAX_QUESTION} characters"),
+                    ));
+                }
+            }
+            (None, Some(s)) => {
+                if s.is_empty() || s.chars().count() > MAX_SQL {
+                    errors.push(FieldError::new(
+                        &["sql"],
+                        format!("Send SQL of 1 to {MAX_SQL} characters"),
+                    ));
+                }
+            }
+            _ => errors.push(FieldError::new(&[], "Send exactly one of question or sql")),
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(cdq_contracts::ask::v1::AskRequest {
+            question,
+            sql,
+            limit: u32::try_from(self.limit).unwrap_or(1),
+            offset: u32::try_from(self.offset).unwrap_or(0),
+        })
+    }
+}

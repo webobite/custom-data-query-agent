@@ -35,6 +35,8 @@ async fn harness(api_key: Option<&str>, burst: u32) -> Harness {
         memory_limit_mb: 256,
         threads: 1,
         timeout_ms: 5_000,
+        personal_columns: vec!["name".into()],
+        sql_max_rows: 1_000,
     };
     tokio::spawn(cdq_query::serve(
         query_settings,
@@ -52,6 +54,10 @@ async fn harness(api_key: Option<&str>, burst: u32) -> Harness {
         query_url: format!("http://{addr}"),
         catalog_url: None,
         quality_url: None,
+        ask_url: None,
+        agents_url: None,
+        ask_rate_per_minute: 20,
+        ask_rate_burst: 5,
         grpc_timeout_ms: 5_000,
         allowed_origins: vec![],
         rate_per_minute: 60,
@@ -249,6 +255,8 @@ async fn missing_data_fails_closed() {
         memory_limit_mb: 256,
         threads: 1,
         timeout_ms: 5_000,
+        personal_columns: vec!["name".into()],
+        sql_max_rows: 1_000,
     };
     tokio::spawn(cdq_query::serve(
         settings,
@@ -283,6 +291,10 @@ fn test_settings() -> Settings {
         query_url: String::new(),
         catalog_url: None,
         quality_url: None,
+        ask_url: None,
+        agents_url: None,
+        ask_rate_per_minute: 20,
+        ask_rate_burst: 5,
         grpc_timeout_ms: 5_000,
         allowed_origins: vec![],
         rate_per_minute: 60,

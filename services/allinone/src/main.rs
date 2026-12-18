@@ -1,12 +1,14 @@
 //! `cdq-allinone`: every service in one process.
 //!
-//! The query service, and the catalog and quality services when
+//! The query and ask services, and the catalog and quality services when
 //! `DATABASE_URL` is set, listen on loopback ports that only this process
 //! knows, with a random internal
 //! signing key that never leaves it. The gateway serves HTTP on `PORT` and
 //! talks to them exactly as it does when they run apart, so the same code is
 //! tested both ways. With `NATS_URL` set too, the ingest and lake writer
 //! services run here as well, so the whole pipeline fits in one container.
+//! With `AGENTS_API_KEY` set too (a key made with `--scopes read,repair`),
+//! the repair agents run here and call this gateway with that key.
 //!
 //! This keeps a free host (one small machine) practical: one container, the
 //! same environment variables as the Python server, nothing else to run.
@@ -46,6 +48,27 @@ async fn main() -> anyhow::Result<()> {
     let mut gateway_settings = cdq_gateway::Settings::from_env()?;
     gateway_settings.query_url = format!("http://{query_addr}");
 
+    // Ask service, always: without a model (ASK_MODEL_PROVIDER=none, or a
+    // model that cannot be reached) questions answer 503 and everything
+    // else, the SQL path of /v1/ask included, keeps working.
+    let mut ask_settings = cdq_ask::Settings::from_env()?;
+    ask_settings.query_url = format!("http://{query_addr}");
+    let ask_listener = TcpListener::bind("127.0.0.1:0").await?;
+    gateway_settings.ask_url = Some(format!("http://{}", ask_listener.local_addr()?));
+    // A bad model setting turns questions off rather than stopping the server.
+    let model = ask_settings.build_model().unwrap_or_else(|err| {
+        tracing::error!(error = %format!("{err:#}"), "ask model settings are invalid; questions are off");
+        std::sync::Arc::new(cdq_ask::NoModel)
+    });
+    tracing::info!(model = %model.label(), "ask service starting");
+    tasks.spawn(cdq_ask::serve_with_model(
+        ask_settings,
+        model,
+        key.clone(),
+        ask_listener,
+        stopped(&stop_rx),
+    ));
+
     // Catalog, only with a database.
     if gateway_settings.database_url.is_some() {
         let catalog_settings = cdq_catalog::Settings::from_env()?;
@@ -77,6 +100,26 @@ async fn main() -> anyhow::Result<()> {
             ));
         } else {
             tracing::info!("NATS_URL is not set: pipeline runs wait until it is");
+        }
+        // Repair agents (Phase 4), only with a key made for them. They call
+        // this process's own gateway with it.
+        if cdq_common::config::env_opt("AGENTS_API_KEY").is_some() {
+            let mut agents_settings = cdq_agents::Settings::from_env()?;
+            let port = gateway_settings
+                .bind
+                .rsplit(':')
+                .next()
+                .unwrap_or("8000")
+                .to_string();
+            agents_settings.gateway_url = format!("http://127.0.0.1:{port}");
+            let agents_listener = TcpListener::bind("127.0.0.1:0").await?;
+            gateway_settings.agents_url = Some(format!("http://{}", agents_listener.local_addr()?));
+            tasks.spawn(cdq_agents::serve(
+                agents_settings,
+                key.clone(),
+                agents_listener,
+                stopped(&stop_rx),
+            ));
         }
     } else {
         tracing::info!("DATABASE_URL is not set: pipelines and per-user keys are off");

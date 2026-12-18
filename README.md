@@ -2,6 +2,12 @@
 
 A powerful TypeScript-based CLI application that allows querying data using natural language, powered by Ollama's local LLM. This application provides an intuitive interface for interacting with CSV data through natural language queries, with a Python FastAPI backend for data processing.
 
+> **The TypeScript CLI is deprecated.** The Rust CLI `cdq` (in `crates/cli`)
+> replaces it and reads the same `QUERY_SERVER_URL` and `QUERY_API_KEY`
+> settings. Build it with `cargo build --release -p cdq-cli`. The TypeScript
+> CLI stays in `mcp-agent-typescript/` for now and still works against both
+> servers. See [The CLI](docs/rust-services.md#the-cli).
+
 ## ✨ Features
 
 - **Natural Language Processing**: Convert plain English queries into structured database filters using Ollama's LLM
@@ -130,7 +136,7 @@ Here are some example queries you can try:
 
 ```
 custom-data-query-agent/
-├── mcp-agent-typescript/    # TypeScript frontend
+├── mcp-agent-typescript/    # TypeScript CLI (deprecated; replaced by crates/cli)
 │   ├── src/
 │   │   ├── config/         # Configuration files
 │   │   │   └── llmConfig.ts  # LLM model configuration
@@ -145,7 +151,9 @@ custom-data-query-agent/
 │   ├── main.py             # FastAPI application
 │   └── requirements.txt    # Python dependencies
 │
-├── proto/, crates/, services/  # Rust rebuild: gateway, query and catalog services
+├── proto/, crates/, services/  # Rust rebuild: gateway, query, ask, catalog and pipeline services, the cdq CLI
+├── security/ask-attacks.json   # Attack questions /v1/ask must refuse (checked in CI)
+├── security/repair-seeds.json  # Seeded failures the repair agents must handle (checked in CI)
 ├── parity/                 # Runs the Python tests against the Rust services
 └── docker/, docker-compose.yml # Rust images and the local stack
 ```
@@ -155,7 +163,11 @@ custom-data-query-agent/
 The Rust services are being built beside the Python server, phase by phase.
 Phase 0 adds a gateway that serves the same API, a DuckDB query service, a
 Postgres catalog, NATS events through an outbox, per-user API keys and an
-all-in-one binary. See [docs/rust-services.md](docs/rust-services.md) for how
+all-in-one binary. Phases 1 and 2 add the data pipeline. Phase 3 adds
+`POST /v1/ask` (questions in plain language, checked by a SQL guard, with
+personal columns masked and every question audited) and the Rust CLI. Phase 4
+adds repair agents that find why a run failed, try a config fix on a copy of
+the table and wait for an admin to approve it. See [docs/rust-services.md](docs/rust-services.md) for how
 to run them, every setting, and the setup that is yours to do.
 
 ## 🔧 Configuration
@@ -190,7 +202,7 @@ Everything is set with environment variables. Nothing secret lives in the code.
 
 GitHub Actions in `.github/workflows`:
 - **CI** (every push and pull request): ruff lint and format check, pytest, `pip-audit`, TypeScript type-check, build and tests, `npm audit`, and a Docker build with a smoke test.
-- **Rust** (every push and pull request): rustfmt, clippy, tests per crate with Postgres and NATS, the Python suite run against the Rust gateway (separate services and all-in-one), `cargo deny`, `cargo audit`, protobuf lint and breaking-change check, and an image build with a smoke test.
+- **Rust** (every push and pull request): rustfmt, clippy, tests per crate with Postgres and NATS, the Python suite run against the Rust gateway (separate services and all-in-one), `cargo deny`, `cargo audit`, protobuf lint and breaking-change check, the `/v1/ask` attack set, and an image build with a smoke test.
 - **CodeQL**: static security analysis for Python, TypeScript and Rust.
 
 Every action is pinned to a full commit SHA; Dependabot keeps the pins, Cargo, pip, npm and Docker dependencies current.

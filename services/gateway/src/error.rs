@@ -39,10 +39,22 @@ pub enum ApiError {
     Forbidden,
     NotFound(&'static str),
     Conflict(&'static str),
+    /// The record is not in a state that allows the request (Phase 4: for
+    /// example approving an incident that is not awaiting approval). The
+    /// message comes from the service that refused, never from user input.
+    Precondition(String),
     PayloadTooLarge,
     BadRequest(&'static str),
-    TooManyRequests { retry_after_secs: u64 },
+    TooManyRequests {
+        retry_after_secs: u64,
+    },
     Unavailable(&'static str),
+    /// The SQL guard refused a question's SQL. The reason is a stable code;
+    /// the SQL itself is audited, never returned.
+    Refused {
+        reason: String,
+        message: String,
+    },
     Timeout,
     Internal,
 }
@@ -64,6 +76,7 @@ impl IntoResponse for ApiError {
             ),
             ApiError::NotFound(what) => (StatusCode::NOT_FOUND, json!({ "detail": what })),
             ApiError::Conflict(what) => (StatusCode::CONFLICT, json!({ "detail": what })),
+            ApiError::Precondition(what) => (StatusCode::CONFLICT, json!({ "detail": what })),
             ApiError::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({ "error": "Request body too large" }),
@@ -83,6 +96,10 @@ impl IntoResponse for ApiError {
             ApiError::Unavailable(what) => {
                 (StatusCode::SERVICE_UNAVAILABLE, json!({ "detail": what }))
             }
+            ApiError::Refused { reason, message } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "detail": format!("The question could not be answered safely: {message}"), "reason": reason }),
+            ),
             ApiError::Timeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 json!({ "detail": "The request took too long" }),
@@ -106,6 +123,12 @@ impl From<tonic::Status> for ApiError {
             Code::NotFound => ApiError::NotFound("Not found"),
             Code::AlreadyExists => ApiError::Conflict("A record with that name already exists"),
             Code::PermissionDenied => ApiError::Forbidden,
+            Code::FailedPrecondition => {
+                ApiError::Precondition(status.message().chars().take(300).collect())
+            }
+            Code::ResourceExhausted => ApiError::TooManyRequests {
+                retry_after_secs: 60,
+            },
             Code::DeadlineExceeded => ApiError::Timeout,
             code => {
                 tracing::error!(?code, message = status.message(), "internal call failed");

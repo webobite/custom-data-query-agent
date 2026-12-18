@@ -25,6 +25,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tonic.workspace = true
+cdq-sqlguard.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

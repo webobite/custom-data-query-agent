@@ -1,5 +1,14 @@
 # Natural Language Query Agent
 
+> **Deprecated.** This CLI is replaced by the Rust CLI `cdq` in
+> [`crates/cli`](../crates/cli). `cdq` reads the same `QUERY_SERVER_URL` and
+> `QUERY_API_KEY` settings, sends questions to the server's `POST /v1/ask`
+> (where a SQL guard checks every query), and can still use a local Ollama
+> with `--local-model`. Build it with `cargo build --release -p cdq-cli`.
+> This folder stays for now so existing setups keep working, and its CI
+> checks still run; it gets security fixes only. See
+> [The CLI](../docs/rust-services.md#the-cli).
+
 A powerful TypeScript-based CLI application that allows querying data using natural language, powered by Ollama's local LLM. This application provides an intuitive interface for interacting with CSV data through natural language queries, with a Python FastAPI backend for data processing.
 
 ## ✨ Features
