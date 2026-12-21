@@ -1,0 +1,45 @@
+# Only the gateway takes traffic from outside the namespace. Every other
+# service accepts calls from inside it only, and the metrics port from the
+# monitoring namespace (label it monitoring=true).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cdq-default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cdq-gateway-public
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: gateway }
+  policyTypes: [Ingress]
+  ingress:
+    - ports: [{ port: 8000 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cdq-internal
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: NotIn, values: [gateway] }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/part-of: cdq }
+      ports:
+        - { port: 50051 }
+        - { port: 50052 }
+        - { port: 50053 }
+        - { port: 50054 }
+        - { port: 50056 }
+    - from:
+        - namespaceSelector:
+            matchLabels: { monitoring: "true" }
+      ports: [{ port: 9100 }]

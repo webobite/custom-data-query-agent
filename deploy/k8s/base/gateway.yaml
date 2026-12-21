@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  labels: { app.kubernetes.io/name: gateway, app.kubernetes.io/part-of: cdq }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: gateway }
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: /metrics
+      labels: { app.kubernetes.io/name: gateway, app.kubernetes.io/part-of: cdq }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: gateway }
+      containers:
+        - name: gateway
+          image: cdq-gateway
+          envFrom:
+            - configMapRef: { name: cdq-config }
+          env:
+            - { name: PORT, value: "8000" }
+            - { name: QUERY_GRPC_URL, value: "http://query:50051" }
+            - { name: CATALOG_GRPC_URL, value: "http://catalog:50052" }
+            - { name: QUALITY_GRPC_URL, value: "http://quality:50053" }
+            - { name: ASK_GRPC_URL, value: "http://ask:50054" }
+            - { name: AGENTS_GRPC_URL, value: "http://agents:50056" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: DATABASE_URL, optional: false } }
+            - name: API_KEY
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: API_KEY, optional: true } }
+            - name: METRICS_TOKEN
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: METRICS_TOKEN, optional: true } }
+            - name: INTERNAL_TOKEN_SECRET
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: INTERNAL_TOKEN_SECRET, optional: false } }
+          ports:
+            - { name: http, containerPort: 8000 }
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  labels: { app.kubernetes.io/name: gateway, app.kubernetes.io/part-of: cdq }
+spec:
+  selector: { app.kubernetes.io/name: gateway }
+  ports:
+    - { name: http, port: 80, targetPort: http }

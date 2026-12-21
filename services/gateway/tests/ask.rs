@@ -54,6 +54,11 @@ async fn harness(with_ask: bool, ask_burst: u32) -> Harness {
             timeout_ms: 5_000,
             personal_columns: vec!["name".into()],
             sql_max_rows: 1_000,
+            data_tenant: "default".into(),
+            tenant_max_concurrent: 8,
+            queue_wait_ms: 2_000,
+            cache_max_bytes: 16 * 1024 * 1024,
+            cache_ttl_secs: 300,
         },
         key.clone(),
         listener,
@@ -107,6 +112,10 @@ async fn harness(with_ask: bool, ask_burst: u32) -> Harness {
             default_tenant: "default".into(),
         },
         metrics_token: None,
+        tenant_rate_per_minute: 0,
+        tenant_rate_burst: 0,
+        oidc: None,
+        ui_enabled: true,
     };
     let state = cdq_gateway::build_state(settings, key).await.unwrap();
     Harness {

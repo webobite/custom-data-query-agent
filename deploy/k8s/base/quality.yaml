@@ -1,0 +1,89 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quality
+  labels: { app.kubernetes.io/name: quality, app.kubernetes.io/part-of: cdq }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels: { app.kubernetes.io/name: quality }
+  strategy:
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  template:
+    metadata:
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: /metrics
+      labels: { app.kubernetes.io/name: quality, app.kubernetes.io/part-of: cdq }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: { type: RuntimeDefault }
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: quality }
+      containers:
+        - name: quality
+          image: cdq-quality
+          envFrom:
+            - configMapRef: { name: cdq-config }
+          env:
+            - { name: QUALITY_GRPC_ADDR, value: "0.0.0.0:50053" }
+            - { name: METRICS_ADDR, value: "0.0.0.0:9100" }
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: DATABASE_URL, optional: false } }
+            - name: INTERNAL_TOKEN_SECRET
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: INTERNAL_TOKEN_SECRET, optional: false } }
+            - name: NATS_URL
+              valueFrom: { configMapKeyRef: { name: cdq-config, key: NATS_URL } }
+            - name: STORAGE_URL
+              valueFrom: { configMapKeyRef: { name: cdq-config, key: STORAGE_URL } }
+            - name: LAKE_CATALOG
+              valueFrom: { configMapKeyRef: { name: cdq-config, key: LAKE_CATALOG } }
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: AWS_ACCESS_KEY_ID, optional: true } }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: cdq-secrets, key: AWS_SECRET_ACCESS_KEY, optional: true } }
+          ports:
+            - { name: grpc, containerPort: 50053 }
+            - { name: metrics, containerPort: 9100 }
+          readinessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: grpc }
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: { sizeLimit: 1Gi } }
+---
+# Headless: the name resolves to every ready copy, and callers spread their
+# gRPC calls over all of them (crates/common/src/grpc.rs). A normal Service
+# would pin each caller's single HTTP/2 connection to one copy.
+apiVersion: v1
+kind: Service
+metadata:
+  name: quality
+  labels: { app.kubernetes.io/name: quality, app.kubernetes.io/part-of: cdq }
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector: { app.kubernetes.io/name: quality }
+  ports:
+    - { name: grpc, port: 50053, targetPort: grpc }

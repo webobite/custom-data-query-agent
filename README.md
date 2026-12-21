@@ -167,7 +167,11 @@ all-in-one binary. Phases 1 and 2 add the data pipeline. Phase 3 adds
 `POST /v1/ask` (questions in plain language, checked by a SQL guard, with
 personal columns masked and every question audited) and the Rust CLI. Phase 4
 adds repair agents that find why a run failed, try a config fix on a copy of
-the table and wait for an admin to approve it. See [docs/rust-services.md](docs/rust-services.md) for how
+the table and wait for an admin to approve it. Phase 5 runs each service on
+its own with autoscaling rules (Kubernetes and Render files), per-tenant
+limits, a result cache, sign-in through an OpenID Connect provider, a web
+page at `/ui/` that shows each fix's evidence chain, and a stage 1 load test
+in CI. See [docs/rust-services.md](docs/rust-services.md) for how
 to run them, every setting, and the setup that is yours to do.
 
 ## 🔧 Configuration

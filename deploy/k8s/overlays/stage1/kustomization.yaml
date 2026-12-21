@@ -1,0 +1,20 @@
+# Stage 1 (up to about 1,000 users, from the plan): gateway and query keep
+# two copies each, the rest one, and each service scales on its own signal.
+#
+#   kubectl kustomize deploy/k8s/overlays/stage1      # render and look
+#   kubectl apply -k deploy/k8s/overlays/stage1       # needs KEDA installed
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cdq
+resources:
+  - namespace.yaml
+  - ../../base
+  - scaling.yaml
+  - ingress.yaml
+patches:
+  - target: { kind: Deployment, name: gateway }
+    patch: |
+      - { op: replace, path: /spec/replicas, value: 2 }
+  - target: { kind: Deployment, name: query }
+    patch: |
+      - { op: replace, path: /spec/replicas, value: 2 }
