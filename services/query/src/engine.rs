@@ -138,6 +138,9 @@ pub struct Engine {
     personal: Vec<String>,
     /// What checked SQL may read.
     policy: cdq_sqlguard::Policy,
+    /// The data's version: a hash of the file it was loaded from. Part of
+    /// every result cache key, so new data never serves an old answer.
+    version: String,
 }
 
 impl Engine {
@@ -146,6 +149,11 @@ impl Engine {
     pub fn load(settings: &Settings) -> anyhow::Result<Self> {
         let path = &settings.data_file;
         anyhow::ensure!(path.is_file(), "data file not found");
+        let version = {
+            use sha2::Digest;
+            let bytes = std::fs::read(path)?;
+            hex::encode(&sha2::Sha256::digest(&bytes)[..12])
+        };
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(&format!(
             "SET memory_limit='{}MB'; SET threads=1; SET preserve_insertion_order=true;",
@@ -206,11 +214,17 @@ impl Engine {
             types,
             personal,
             policy,
+            version,
         })
     }
 
     pub fn records(&self) -> u64 {
         self.records
+    }
+
+    /// The version of the data this engine serves.
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     fn connection(&self) -> Result<Connection, QueryError> {
@@ -513,6 +527,11 @@ mod tests {
             timeout_ms: 5_000,
             personal_columns: vec!["name".into()],
             sql_max_rows: 1_000,
+            data_tenant: "default".into(),
+            tenant_max_concurrent: 8,
+            queue_wait_ms: 2_000,
+            cache_max_bytes: 16 * 1024 * 1024,
+            cache_ttl_secs: 300,
         };
         let e = Engine::load(&settings).unwrap();
         Arc::new(e)

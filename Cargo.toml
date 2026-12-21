@@ -8,6 +8,7 @@ members = [
     "crates/connectors",
     "crates/sqlguard",
     "crates/cli",
+    "crates/loadtest",
     "services/ask",
     "services/agents",
     "services/ingest",

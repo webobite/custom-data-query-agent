@@ -1,0 +1,64 @@
+{
+  "realm": "cdq",
+  "enabled": true,
+  "displayName": "Data query agent (local)",
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "bruteForceProtected": true,
+  "accessTokenLifespan": 300,
+  "roles": {
+    "realm": [
+      { "name": "cdq-read", "description": "Read data, schema, runs and incidents" },
+      { "name": "cdq-run", "description": "Start pipeline runs" },
+      { "name": "cdq-admin", "description": "Manage sources, approve fixes" }
+    ]
+  },
+  "clientScopes": [
+    {
+      "name": "cdq-api",
+      "protocol": "openid-connect",
+      "attributes": { "include.in.token.scope": "false" },
+      "protocolMappers": [
+        {
+          "name": "cdq-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": { "included.custom.audience": "cdq-api", "access.token.claim": "true", "id.token.claim": "false" }
+        },
+        {
+          "name": "tenant",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
+          "config": {
+            "user.attribute": "tenant",
+            "claim.name": "tenant",
+            "jsonType.label": "String",
+            "access.token.claim": "true",
+            "id.token.claim": "false",
+            "userinfo.token.claim": "false"
+          }
+        }
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "cdq-ui",
+      "name": "Repairs web UI",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": ["http://localhost:8000/ui/"],
+      "webOrigins": ["http://localhost:8000"],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:8000/ui/"
+      },
+      "defaultClientScopes": ["cdq-api", "roles", "basic"]
+    }
+  ]
+}

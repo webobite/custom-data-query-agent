@@ -793,6 +793,7 @@ dependencies = [
  "cdq-query",
  "cdq-sqlguard",
  "chrono",
+ "metrics",
  "prost",
  "reqwest 0.13.5",
  "serde",
@@ -931,10 +932,12 @@ dependencies = [
  "hex",
  "http",
  "http-body-util",
+ "jsonwebtoken",
  "metrics",
  "prost",
  "prost-types",
  "rand 0.9.5",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -995,6 +998,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdq-loadtest"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "cdq-outbox"
 version = "0.1.0"
 dependencies = [
@@ -1052,7 +1068,10 @@ dependencies = [
  "cdq-sqlguard",
  "chrono",
  "duckdb",
+ "hex",
+ "metrics",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",

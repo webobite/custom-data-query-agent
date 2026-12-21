@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 async-trait.workspace = true
 cdq-common.workspace = true
+metrics.workspace = true
 cdq-contracts.workspace = true
 cdq-sqlguard.workspace = true
 chrono.workspace = true
