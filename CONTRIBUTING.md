@@ -2,6 +2,16 @@
 
 Thanks for helping. This page covers how to build, test and send a change.
 
+```mermaid
+flowchart LR
+    branch["Branch from main"] --> change["Make the change"]
+    change --> checks["fmt, clippy, tests<br/>+ the checks for that area"]
+    checks --> docs["Update docs/<br/>if behaviour changed"]
+    docs --> pr["Open a PR against main"]
+    pr --> ci["CI green"]
+    ci --> review["Review and merge<br/>by the owner"]
+```
+
 ## Set up
 
 - Rust 1.95 or newer (`rustup toolchain install stable`)

@@ -3,6 +3,31 @@
 This page sums up how the system keeps data and secrets safe. The details are
 on the pages linked from each section.
 
+```mermaid
+flowchart LR
+    subgraph untrusted["Untrusted input"]
+        callers["Callers"]
+        model["Model output"]
+        data["Source rows"]
+    end
+    subgraph edge["Public edge"]
+        gateway["gateway<br/>keys, tokens, scopes,<br/>rate limits"]
+    end
+    subgraph internal["Internal (signed token on every call)"]
+        ask["ask + SQL guard"]
+        query["query<br/>guard again, read-only"]
+        agents["agents<br/>propose only"]
+        ingest["ingest"]
+    end
+    secrets[("CDQ_SECRET_* on ingest only")]
+    approve["Admin approval"]
+    callers --> gateway --> ask --> query
+    model --> ask
+    data --> ingest
+    secrets --> ingest
+    agents -->|"fix waits for"| approve
+```
+
 ## Trust boundaries
 
 - **Only the gateway is public.** Every other service needs a signed,

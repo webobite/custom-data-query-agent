@@ -7,6 +7,28 @@ to `.env` and never commit `.env`.
 The settings are grouped by area below. "Used by" names the services that
 read each one; the all-in-one binary reads all of them.
 
+What each service needs to start (dotted lines are optional):
+
+```mermaid
+flowchart LR
+    secret["INTERNAL_TOKEN_SECRET"]
+    pg[("DATABASE_URL")]
+    nats[("NATS_URL")]
+    store[("STORAGE_URL")]
+    model["ASK_MODEL_* /<br/>AGENTS_MODEL_*"]
+    gateway --> secret
+    gateway -.->|"keys, audit"| pg
+    query --> secret
+    ask --> secret
+    ask --> model
+    catalog --> secret & pg & nats
+    quality --> secret & pg & nats & store
+    ingest --> pg & nats & store
+    lakewriter --> pg & nats & store
+    agents --> secret & pg & nats
+    agents -.->|"optional"| model
+```
+
 ## Core
 
 | Variable | Used by | Default | Purpose |

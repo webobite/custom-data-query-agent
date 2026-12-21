@@ -13,6 +13,17 @@ the sample pipeline, and how to run the tests.
 
 ## Three ways to run it
 
+```mermaid
+flowchart TD
+    start{"What do you want to try?"}
+    start -->|"Query the sample data"| one["1. cargo run --bin cdq-allinone"]
+    start -->|"The whole pipeline"| two["2. docker compose up --build"]
+    start -->|"Work on one service"| three["3. Each binary with cargo,<br/>Postgres and NATS from compose"]
+    one -->|"add DATABASE_URL"| db["+ API keys, audit log,<br/>catalog, quality"]
+    db -->|"add NATS_URL"| nats["+ ingest and lakewriter:<br/>the whole pipeline"]
+    nats -->|"add AGENTS_API_KEY"| agents["+ repair agents"]
+```
+
 ### 1. One process, no database
 
 ```bash

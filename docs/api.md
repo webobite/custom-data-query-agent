@@ -2,6 +2,20 @@
 
 The gateway is the only public service. It listens on `PORT` (8000).
 
+```mermaid
+flowchart LR
+    req["Request"] --> who{"Who is calling?"}
+    who -->|"Per-user key"| hash["Argon2 hash check"]
+    who -->|"Shared API_KEY"| legacy["Scopes from LEGACY_KEY_SCOPES"]
+    who -->|"OIDC token"| oidc["Signature, issuer,<br/>audience, expiry"]
+    who -->|"Bad key"| e401["401"]
+    hash & legacy & oidc --> scope{"Has the route's scope?"}
+    scope -->|"No"| e403["403"]
+    scope -->|"Yes"| limit{"Within key and<br/>tenant limits?"}
+    limit -->|"No"| e429["429 + Retry-After"]
+    limit -->|"Yes"| call["Signed internal gRPC call<br/>to the right service"]
+```
+
 ## Authentication
 
 Send a key as `X-API-Key: ...` or `Authorization: Bearer ...`. With
