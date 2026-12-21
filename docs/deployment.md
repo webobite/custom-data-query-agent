@@ -6,6 +6,20 @@ Everything lives in `.github/workflows`. Every action is pinned to a full
 commit SHA, and Dependabot keeps the pins and the Cargo, pip, npm and Docker
 dependencies current, once a week.
 
+```mermaid
+flowchart LR
+    pr["Push or pull request"] --> rust["rust.yml"]
+    pr --> ci["ci.yml (legacy apps)"]
+    pr --> codeql["codeql.yml"]
+    main["Push to main"] --> ci
+    ci -->|"passes"| deploy["deploy.yml"]
+    deploy --> ghcr["Python server image<br/>to GHCR"]
+    ghcr --> render["Render deploy hook"]
+    render --> health["Wait for /health"]
+    cron["Every 15 minutes"] --> sched["scheduled-runs.yml"]
+    sched -->|"POST /v1/schedules/run-due"| gw["Hosted gateway"]
+```
+
 ### `rust.yml` (pushes to `main`, every pull request)
 
 | Job | What it checks |
@@ -72,6 +86,30 @@ repair agents. On a free Render web service, the scheduled-runs workflow wakes
 it.
 
 ### Stage 1: each service on its own
+
+```mermaid
+flowchart TB
+    internet["Internet"] --> ingress["Ingress / Render web service"]
+    ingress --> gw1["gateway"] & gw2["gateway"]
+    subgraph scaled["Private services, each scaled on its own signal"]
+        q1["query"]
+        q2["query"]
+        ask["ask<br/>(model calls waiting)"]
+        catalog["catalog"]
+        ingest["ingest<br/>(NATS backlog)"]
+        quality["quality<br/>(NATS backlog)"]
+        lakewriter["lakewriter"]
+        agents["agents"]
+    end
+    gw1 & gw2 --> q1 & q2 & ask & catalog & quality & agents
+    ask --> q1 & q2
+    pg[("Postgres")]
+    nats[("NATS")]
+    bucket[("Bucket")]
+    catalog & ingest & quality & lakewriter & agents --> nats
+    ingest & quality & lakewriter --> bucket
+    catalog & ingest & quality & lakewriter & agents & gw1 & gw2 --> pg
+```
 
 These deploy files exist, but nothing in this repository applies them:
 

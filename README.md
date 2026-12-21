@@ -38,24 +38,56 @@ chosen by configuration.
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    client["cdq CLI, curl, web UI<br/>(API keys or sign-in tokens)"]
+    model["Ollama or an<br/>OpenAI-style API"]
+
+    subgraph cdq["Custom Data Query Agent"]
+        gateway["gateway<br/>public HTTP API"]
+        ask["ask"]
+        query["query<br/>DuckDB, read-only"]
+        catalog["catalog"]
+        quality["quality"]
+        agents["agents"]
+        ingest["ingest"]
+        lakewriter["lakewriter"]
+    end
+
+    nats[("NATS JetStream")]
+    pg[("Postgres")]
+    lake[("DuckLake tables<br/>Parquet + Postgres catalog")]
+
+    client -->|HTTP| gateway
+    gateway -->|gRPC| ask
+    gateway -->|gRPC| query
+    gateway -->|gRPC| catalog
+    gateway -->|gRPC| quality
+    gateway -->|gRPC| agents
+    ask -->|gRPC| query
+    ask -->|HTTP| model
+    agents -->|HTTP, own key| gateway
+
+    catalog -->|outbox events| nats
+    nats --> ingest
+    nats --> quality
+    nats --> lakewriter
+    nats --> agents
+    lakewriter --> lake
+    catalog --- pg
 ```
-          cdq CLI, curl, /ui  (API keys or OIDC tokens)
-                         |
-                         v  HTTP
-                    +---------+   gRPC    +-------+   HTTP   +----------------------+
-                    | gateway | --------> |  ask  | -------> | Ollama or an         |
-                    +---------+           +-------+          | OpenAI-style API     |
-                     |  |  |  |               | gRPC         +----------------------+
-         +-----------+  |  |  +----------+    v
-         v              v  v             v  +-------+
-    +---------+  +---------+  +--------+    | query |  DuckDB, read-only
-    | catalog |  | quality |  | agents |    +-------+
-    +---------+  +---------+  +--------+
-         | outbox      ^           ^ (events; calls the gateway with its own key)
-         v             |           |
-   NATS JetStream:  run.requested -> ingest -> batch.staged -> quality -> batch.passed -> lakewriter
-                                                                                            |
-                                                  DuckLake tables (Parquet files + Postgres catalog)
+
+A pipeline run moves through the services like this:
+
+```mermaid
+flowchart LR
+    catalog -->|run.requested| ingest
+    ingest -->|batch.staged| quality
+    quality -->|batch.passed| lakewriter
+    lakewriter -->|batch.committed| catalog
+    ingest -.->|run.failed| catalog
+    quality -.->|run.failed| catalog
+    lakewriter -.->|run.failed| catalog
 ```
 
 Only the gateway is reachable from outside. It checks the caller, then signs
@@ -136,20 +168,18 @@ still to come:
 
 ## Repository layout
 
-```
-proto/cdq/                    gRPC and event contracts (checked by buf in CI)
-crates/                       shared libraries: contracts, common, outbox, storage,
-                              connectors, sqlguard, the cdq CLI, the load tester
-services/                     gateway, query, ask, catalog, ingest, quality,
-                              lakewriter, agents, allinone
-docker/, docker-compose.yml   one image recipe for every service, and the local stack
-deploy/                       Kubernetes stage 1 overlay with KEDA, Render Blueprint, Keycloak realm
-pipelines/sample/             the sample CSV as a first pipeline
-e2e/, parity/, loadtest/      end-to-end check, Python suite against Rust, stage 1 load test
-security/                     attack questions and seeded failures checked in CI
-mcp-server-python/            the original FastAPI server (still the deployed one)
-mcp-agent-typescript/         the original TypeScript CLI (deprecated)
-```
+| Path | What it holds |
+| --- | --- |
+| `proto/cdq/` | gRPC and event contracts (checked by buf in CI) |
+| `crates/` | Shared libraries: contracts, common, outbox, storage, connectors, sqlguard, the `cdq` CLI, the load tester |
+| `services/` | gateway, query, ask, catalog, ingest, quality, lakewriter, agents, allinone |
+| `docker/`, `docker-compose.yml` | One image recipe for every service, and the local stack |
+| `deploy/` | Kubernetes stage 1 overlay with KEDA, Render Blueprint, Keycloak realm |
+| `pipelines/sample/` | The sample CSV as a first pipeline |
+| `e2e/`, `parity/`, `loadtest/` | End-to-end check, Python suite against Rust, stage 1 load test |
+| `security/` | Attack questions and seeded failures checked in CI |
+| `mcp-server-python/` | The original FastAPI server (still the deployed one) |
+| `mcp-agent-typescript/` | The original TypeScript CLI (deprecated) |
 
 ## Contributing
 

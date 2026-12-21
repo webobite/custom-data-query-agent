@@ -6,6 +6,33 @@ the API.
 
 ## How a question is answered
 
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant G as gateway
+    participant A as ask
+    participant M as Model
+    participant Q as query
+    C->>G: POST /v1/ask {"question": "..."}
+    G->>A: gRPC, with the caller's tenant and scopes
+    A->>Q: Which tables and columns may this caller see?
+    Q-->>A: Columns, types, masked columns, known values
+    A->>M: Prompt: schema, then the question as data
+    M-->>A: SQL (untrusted)
+    A->>A: SQL guard: one safe SELECT, LIMIT capped
+    alt Refused
+        A-->>G: Refusal reason
+        G-->>C: 422 with reason
+    else Allowed
+        A->>Q: Checked SQL
+        Q->>Q: Guard again, masked view, read-only transaction
+        Q-->>A: Rows
+        A-->>G: SQL, columns, rows, masked_columns
+        G-->>C: 200
+    end
+    Note over G: Every question, its SQL and any refusal go to the audit log
+```
+
 1. The ask service reads the tables a caller may see from the query service
    (columns, types, which are masked, and up to 30 known values for short
    text columns) and writes a prompt. The question goes in its own block, and
@@ -82,7 +109,7 @@ checks the data is unchanged. Add a line to the file for any new attack.
 `cdq` replaces the TypeScript CLI in `mcp-agent-typescript/`. Build it with
 `cargo build --release -p cdq-cli`; the binary is `target/release/cdq`.
 
-```
+```bash
 cdq                                   # type questions; next, sql <SQL>, help, exit
 cdq ask "How many people work in each department?"
 cdq sql "SELECT department, avg(project_hours) AS hours FROM employees GROUP BY 1"

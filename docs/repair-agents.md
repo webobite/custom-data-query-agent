@@ -11,6 +11,21 @@ The service listens for `run.failed`, `checks.degraded` and trial
 `batch.committed` events, and works each failure as an incident in four
 steps. Each step is written to the evidence ledger.
 
+```mermaid
+flowchart LR
+    event["run.failed or<br/>checks.degraded"] --> triage["Triage<br/>severity"]
+    triage --> inv["Investigator<br/>cause"]
+    inv --> fixer["Fixer<br/>candidate fix + trial on a copy"]
+    fixer --> rev["Reviewer<br/>compare with last good run"]
+    rev -->|"Passes"| wait["Waits for an admin"]
+    rev -->|"Fails"| fixer
+    inv -->|"No fix possible"| hand["Handed over<br/>with findings"]
+    fixer -->|"Limit reached"| hand
+    wait -->|"Approve"| apply["New config version,<br/>pipeline runs again"]
+    wait -->|"Reject"| rej["Rejected"]
+    triage & inv & fixer & rev -.-> ledger[("Evidence ledger<br/>append-only")]
+```
+
 1. **Triage** sets the severity from the failed stage and the reject share.
    It only reads.
 2. **Investigator** finds the cause: a renamed column (the source sends a new
@@ -38,6 +53,27 @@ trial, a limit reached) is handed over with what they found.
 
 The [web UI](sign-in-and-ui.md#the-web-ui) at `/ui/` shows each incident's
 evidence chain.
+
+Each incident is a small state machine kept in Postgres, so a restarted
+service carries on where the last one stopped:
+
+```mermaid
+stateDiagram-v2
+    [*] --> open
+    open --> triaged
+    triaged --> investigated
+    investigated --> trial_running
+    trial_running --> investigated: trial failed, next candidate
+    trial_running --> awaiting_approval
+    investigated --> handed_over: no fix
+    trial_running --> handed_over: refused or failed trial, or a limit
+    awaiting_approval --> approved
+    awaiting_approval --> rejected
+    approved --> applied
+    applied --> [*]
+    handed_over --> [*]
+    rejected --> [*]
+```
 
 ## Safety rules
 

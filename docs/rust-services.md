@@ -3,6 +3,19 @@
 This page has been split into smaller pages. See the
 [documentation index](README.md).
 
+```mermaid
+flowchart LR
+    old["rust-services.md<br/>(old single page)"] --> a["architecture.md"]
+    old --> g["getting-started.md"]
+    old --> api["api.md"]
+    old --> p["pipelines.md"]
+    old --> ask["ask.md"]
+    old --> r["repair-agents.md"]
+    old --> s["sign-in-and-ui.md"]
+    old --> c["configuration.md"]
+    old --> d["deployment.md"]
+```
+
 | Section that was here | Now at |
 | --- | --- |
 | Layout, how the pieces talk, a pipeline run, exactly once | [Architecture](architecture.md) |

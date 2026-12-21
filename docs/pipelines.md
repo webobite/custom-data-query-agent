@@ -6,6 +6,18 @@ pipelines, and how to watch and fix runs. For the routes, see the
 [API reference](api.md). For how a run moves between services, see
 [Architecture](architecture.md#a-pipeline-run).
 
+```mermaid
+flowchart LR
+    src["Source<br/>file, s3/gs, postgres, rest"] --> read["ingest reads<br/>(only rows past the cursor)"]
+    read --> types["quality: turn columns<br/>into their types"]
+    types --> checks["quality: run the checks"]
+    checks -.->|"failing rows"| rejects[("quality.rejects")]
+    checks --> share{"Rejected share above<br/>max_reject_fraction?"}
+    share -->|"Yes"| fail["Run fails;<br/>nothing reaches the lake"]
+    share -->|"No"| write["lakewriter:<br/>append, merge or replace"]
+    write --> table[("New snapshot of<br/>lake.tenant.table")]
+```
+
 ## Sources
 
 Register a source with `POST /v1/sources` and a `kind`:
@@ -100,6 +112,21 @@ themselves; `POST /v1/runs/{id}/retry` starts one by hand.
   lake table's rows.
 
 ## Operations
+
+```mermaid
+flowchart TD
+    ev["A service takes an event"] --> saved{"Work saved?"}
+    saved -->|"Yes"| ack["Acknowledge"]
+    saved -->|"No"| again["NATS delivers it again<br/>after EVENT_ACK_WAIT_SECS"]
+    again --> last{"Last try?<br/>(EVENT_MAX_DELIVER)"}
+    last -->|"No"| ev
+    last -->|"Yes"| dlq["Copy to CDQ_DEAD_LETTERS"]
+    dlq --> failed["Run marked failed"]
+    failed --> alert["Alert raised;<br/>webhook POST if set"]
+    failed --> retry{"Source unreachable and<br/>max_retries left?"}
+    retry -->|"Yes"| auto["Catalog starts a new try after<br/>retry_delay_secs, doubling"]
+    retry -->|"No"| hand["Retry by hand:<br/>POST /v1/runs/id/retry"]
+```
 
 ### Dead letters
 

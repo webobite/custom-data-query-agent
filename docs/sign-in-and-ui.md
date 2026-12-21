@@ -5,6 +5,21 @@
 With `OIDC_ISSUER` set, the gateway takes access tokens from an OpenID Connect
 provider such as Keycloak, as `Authorization: Bearer`, beside API keys.
 
+```mermaid
+sequenceDiagram
+    participant B as Browser (/ui/)
+    participant G as gateway
+    participant P as Sign-in provider
+    B->>G: GET /ui/ and /ui/config.json
+    B->>P: Sign in (authorization code with PKCE)
+    P-->>B: Access token
+    B->>G: API call with Authorization: Bearer token
+    G->>P: Fetch published keys (cached)
+    G->>G: Check signature, issuer, audience, expiry
+    G->>G: cdq-read / cdq-run / cdq-admin roles become scopes
+    G-->>B: Incidents and evidence (read only)
+```
+
 - It checks the signature against the provider's published keys, the issuer,
   the audience (`OIDC_AUDIENCE`, default `cdq-api`) and the expiry.
 - Roles named `cdq-read`, `cdq-run` and `cdq-admin` become scopes

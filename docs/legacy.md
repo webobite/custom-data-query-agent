@@ -14,6 +14,17 @@ The Rust gateway serves the same routes as the Python server, and the parity
 check (`parity/run.sh`) runs the unchanged Python test suite against it, so
 clients of either work with both.
 
+```mermaid
+flowchart LR
+    ts["TypeScript CLI<br/>(deprecated)"] -->|"question"| ollama["Ollama"]
+    ollama -->|"filters JSON"| ts
+    ts -->|"POST /query"| py["Python server<br/>(deployed today)"]
+    ts -->|"POST /query"| rust["Rust gateway"]
+    cdq["cdq CLI"] -->|"POST /v1/ask"| rust
+    tests["Python test suite"] -->|"parity/run.sh"| rust
+    tests --> py
+```
+
 ## Python server
 
 ```bash

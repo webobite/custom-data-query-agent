@@ -5,6 +5,39 @@ public. The rest talk to it over gRPC, and the pipeline steps talk to each
 other through NATS JetStream events. Each service can run as many copies as
 it needs, or all of them can run in one process.
 
+```mermaid
+flowchart TB
+    client["Callers: cdq CLI, curl, web UI"]
+    subgraph public["Public"]
+        gateway["gateway"]
+    end
+    subgraph private["Private services (internal token on every call)"]
+        query["query"]
+        ask["ask"]
+        catalog["catalog"]
+        quality["quality"]
+        agents["agents"]
+        ingest["ingest"]
+        lakewriter["lakewriter"]
+    end
+    subgraph infra["Infrastructure"]
+        pg[("Postgres<br/>one schema per service")]
+        nats[("NATS JetStream<br/>CDQ_RUNS, CDQ_DEAD_LETTERS")]
+        store[("Object storage<br/>folder, S3 or GCS")]
+    end
+    model["Model: Ollama or OpenAI-style API"]
+
+    client -->|HTTP| gateway
+    gateway -->|gRPC| query & ask & catalog & quality & agents
+    ask -->|gRPC| query
+    ask --> model
+    agents -->|HTTP with its own key| gateway
+    catalog -->|outbox| nats
+    nats --> ingest & quality & lakewriter & agents & catalog
+    ingest & quality & lakewriter --> store
+    gateway & catalog & ingest & quality & lakewriter & agents --> pg
+```
+
 ## Services
 
 | Service | Binary | Talks over | What it does |
@@ -49,17 +82,53 @@ a service directly does nothing. Every service shares the same
 `INTERNAL_TOKEN_SECRET`; the all-in-one binary makes a random one at start
 that never leaves the process.
 
+```mermaid
+sequenceDiagram
+    participant C as Caller
+    participant G as gateway
+    participant S as query / catalog / ...
+    C->>G: HTTP request with API key or sign-in token
+    G->>G: Check the key or token, scope and rate limits
+    G->>G: Sign a 60-second token (tenant, caller, scopes, audience)
+    G->>S: gRPC call with the internal token
+    S->>S: Check the signature and that the audience is its own name
+    S-->>G: Result
+    G-->>C: JSON answer
+```
+
 Callers of a gRPC service look its name up every `GRPC_DNS_REFRESH_SECS` (15)
 and spread calls over every address it returns, so a new copy takes load as
 soon as it starts. A comma-separated list of URLs works too.
 
 ## A pipeline run
 
+```mermaid
+sequenceDiagram
+    participant G as gateway
+    participant C as catalog
+    participant N as NATS
+    participant I as ingest
+    participant Q as quality
+    participant L as lakewriter
+    G->>C: Start a run (gRPC)
+    C->>C: Write run row + run.requested in one transaction
+    C->>N: Relay publishes run.requested (per tenant)
+    N->>I: run.requested
+    I->>I: Read source, write raw.parquet
+    I->>N: batch.staged
+    N->>Q: batch.staged
+    Q->>Q: Type columns, run checks, keep rejects
+    alt Too many rows fail
+        Q->>N: run.failed
+    else Checks pass
+        Q->>N: batch.passed
+        N->>L: batch.passed
+        L->>L: Commit one DuckLake snapshot tagged with the run
+        L->>N: batch.committed
+    end
+    N->>C: staged / checked / committed / failed
 ```
-gateway -> catalog --run.requested--> ingest --batch.staged--> quality --batch.passed--> lakewriter
-              ^                                                                             |
-              +------------------------- batch.committed / run.failed ----------------------+
-```
+
 
 1. **Catalog** writes the run and a `run.requested.<tenant>` event in one
    database transaction. The event carries the whole pipeline spec (source,
@@ -81,6 +150,24 @@ gateway -> catalog --run.requested--> ingest --batch.staged--> quality --batch.p
    and `replace` swaps the table's contents.
 5. **Catalog** follows the events and moves the run to `staged`, `checked`,
    `committed` or `failed`. A run never moves backwards.
+
+A run's status only moves forward:
+
+```mermaid
+stateDiagram-v2
+    [*] --> requested
+    requested --> staged: batch.staged
+    staged --> checked: batch.passed
+    checked --> committed: batch.committed
+    requested --> failed
+    staged --> failed
+    checked --> failed
+    committed --> [*]
+    failed --> [*]
+```
+
+An event that arrives late can skip a status, but nothing moves a run back,
+and a finished run never changes.
 
 A relay publishes outbox events to the NATS stream `CDQ_RUNS`, with the event
 id as the message id, so NATS drops a resend inside two minutes.

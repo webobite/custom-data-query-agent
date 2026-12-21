@@ -3,6 +3,21 @@
 Start with [Getting started](getting-started.md) to run the services, then
 read [Architecture](architecture.md) for how they fit together.
 
+A suggested reading order:
+
+```mermaid
+flowchart LR
+    start["Getting started"] --> arch["Architecture"]
+    arch --> api["API reference"]
+    arch --> pipes["Pipelines"]
+    arch --> ask["Questions and the CLI"]
+    arch --> agents["Repair agents"]
+    arch --> signin["Sign-in and the web UI"]
+    api & pipes & ask & agents & signin --> config["Configuration"]
+    config --> deploy["Deployment"]
+    arch --> sec["Security"]
+```
+
 | Page | What it covers |
 | --- | --- |
 | [Getting started](getting-started.md) | Running locally, the sample pipeline, running the tests |
@@ -20,6 +35,15 @@ read [Architecture](architecture.md) for how they fit together.
 ## How the rebuild was done
 
 The Rust services were built in six phases, each in its own pull request:
+
+```mermaid
+flowchart LR
+    p0["Phase 0<br/>gateway, query, catalog,<br/>outbox, keys"] --> p1["Phase 1<br/>file pipeline,<br/>exactly once"]
+    p1 --> p2["Phase 2<br/>Postgres and REST,<br/>schedules, operations"]
+    p2 --> p3["Phase 3<br/>/v1/ask, SQL guard,<br/>cdq CLI"]
+    p3 --> p4["Phase 4<br/>repair agents"]
+    p4 --> p5["Phase 5<br/>scaling, sign-in,<br/>web UI, load test"]
+```
 
 | Phase | What it added |
 | --- | --- |
