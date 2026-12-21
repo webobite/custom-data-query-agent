@@ -26,7 +26,7 @@ use cdq_outbox::consumer::{ConsumerSettings, Delivery, Handler, run_consumer};
 use cdq_outbox::events::{enqueue_event, enqueue_run_failed, envelope, read_envelope};
 use cdq_outbox::nats::NatsSettings;
 use cdq_outbox::stages;
-use cdq_storage::{Storage, StorageError, staging_prefix};
+use cdq_storage::{Storage, StorageError, batch_prefix};
 use prost::Message;
 use sqlx::PgPool;
 use sqlx::migrate::Migrator;
@@ -201,6 +201,74 @@ impl PassedHandler {
     }
 }
 
+impl PassedHandler {
+    /// Phase 4: writes a trial batch into a private copy of the table at the
+    /// last good run's snapshot and reports how it went. The lake is never
+    /// changed and no commit is recorded.
+    #[allow(clippy::too_many_arguments)]
+    async fn trial(
+        &self,
+        event_id: Uuid,
+        tenant: &str,
+        trace: &str,
+        event: &ev::BatchPassed,
+        spec: &ev::PipelineSpec,
+        req: CommitRequest,
+        file: tempfile::NamedTempFile,
+    ) -> anyhow::Result<()> {
+        let lake = self.lake.clone();
+        let base = spec.trial_base_snapshot;
+        let outcome = tokio::task::spawn_blocking(move || lake::trial(&lake, &req, base)).await?;
+        drop(file);
+        let result = match outcome {
+            Ok(r) => r,
+            Err(e) => {
+                let reason = match e.downcast_ref::<lake::Refused>() {
+                    Some(refused) => refused.to_string(),
+                    None => format!("the trial could not be written to the copy: {e}"),
+                };
+                let reason: String = reason.chars().take(400).collect();
+                let out = self
+                    .fail(event_id, tenant, trace, event, &reason, false)
+                    .await;
+                let _ = self
+                    .storage
+                    .delete_prefix(&batch_prefix(tenant, &event.run_id, "trial"))
+                    .await;
+                return out;
+            }
+        };
+        let mut tx = self.pool.begin().await?;
+        if !cdq_outbox::try_mark_processed(&mut tx, CONSUMER, event_id).await? {
+            return Ok(());
+        }
+        let env = envelope(tenant, trace, &event.run_id, "committed");
+        let out = ev::BatchCommitted {
+            envelope: Some(env.clone()),
+            run_id: event.run_id.clone(),
+            pipeline_id: event.pipeline_id.clone(),
+            target_table: spec.target_table.clone(),
+            rows_loaded: result.rows_loaded,
+            snapshot_id: 0,
+            trial: true,
+            table_rows: result.table_rows,
+        };
+        enqueue_event(&mut tx, &env, stages::BATCH_COMMITTED, &out).await?;
+        tx.commit().await?;
+        tracing::info!(
+            run_id = %event.run_id,
+            base_snapshot = result.base_snapshot,
+            rows = result.rows_loaded,
+            "trial written to a private copy"
+        );
+        let _ = self
+            .storage
+            .delete_prefix(&batch_prefix(tenant, &event.run_id, "trial"))
+            .await;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl Handler for PassedHandler {
     async fn handle(&self, delivery: &Delivery) -> anyhow::Result<()> {
@@ -264,8 +332,24 @@ impl Handler for PassedHandler {
             parquet_path: file.path().to_path_buf(),
             run_id: event.run_id.clone(),
         };
+        if spec.run_kind == "trial" {
+            return self
+                .trial(event_id, &tenant, &trace, &event, &spec, req, file)
+                .await;
+        }
         let lake = self.lake.clone();
-        let result = tokio::task::spawn_blocking(move || lake::commit(&lake, &req)).await??;
+        let result = match tokio::task::spawn_blocking(move || lake::commit(&lake, &req)).await? {
+            Ok(r) => r,
+            Err(e) => match e.downcast_ref::<lake::Refused>() {
+                Some(refused) => {
+                    let reason = refused.to_string();
+                    return self
+                        .fail(event_id, &tenant, &trace, &event, &reason, false)
+                        .await;
+                }
+                None => return Err(e),
+            },
+        };
         drop(file);
         cdq_common::faults::crash_point("lakewriter.after_lake_commit");
         let rows_loaded = if result.already_committed {
@@ -299,6 +383,8 @@ impl Handler for PassedHandler {
             target_table: spec.target_table.clone(),
             rows_loaded,
             snapshot_id: result.snapshot_id,
+            trial: false,
+            table_rows: 0,
         };
         enqueue_event(&mut tx, &env, stages::BATCH_COMMITTED, &out).await?;
         tx.commit().await?;
@@ -315,7 +401,7 @@ impl Handler for PassedHandler {
         );
         let _ = self
             .storage
-            .delete_prefix(&staging_prefix(&tenant, &event.run_id))
+            .delete_prefix(&batch_prefix(&tenant, &event.run_id, &spec.run_kind))
             .await;
         Ok(())
     }

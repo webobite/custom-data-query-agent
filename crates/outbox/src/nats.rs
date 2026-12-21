@@ -25,6 +25,10 @@ pub const BATCHES_STREAM: &str = "CDQ_BATCHES";
 /// The stream that holds table events (`table.rollback.<tenant>`,
 /// `table.rolled_back.<tenant>`).
 pub const TABLES_STREAM: &str = "CDQ_TABLES";
+/// The stream that holds repair events (`checks.degraded.<tenant>`,
+/// `fix.proposed.<tenant>`, `fix.approved.<tenant>`, `fix.applied.<tenant>`).
+/// Added in Phase 4.
+pub const REPAIRS_STREAM: &str = "CDQ_REPAIRS";
 /// The stream that holds events no consumer could handle after every
 /// delivery: `dlq.<consumer>.<original subject>`, with the reason in headers.
 pub const DEAD_LETTER_STREAM: &str = "CDQ_DEAD_LETTERS";
@@ -93,6 +97,16 @@ pub async fn ensure_streams(js: &jetstream::Context) -> anyhow::Result<()> {
         subjects: vec!["table.>".to_string()],
         duplicate_window: DUPLICATE_WINDOW,
         max_age: Duration::from_secs(7 * 24 * 3600),
+        storage: stream::StorageType::File,
+        ..Default::default()
+    })
+    .await?;
+    js.get_or_create_stream(stream::Config {
+        name: REPAIRS_STREAM.to_string(),
+        subjects: vec!["checks.>".to_string(), "fix.>".to_string()],
+        duplicate_window: DUPLICATE_WINDOW,
+        // Kept as long as dead letters: a fix may wait days for approval.
+        max_age: Duration::from_secs(30 * 24 * 3600),
         storage: stream::StorageType::File,
         ..Default::default()
     })

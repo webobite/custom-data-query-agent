@@ -1,12 +1,18 @@
 //! Handles `batch.staged.<tenant>`.
+//!
+//! Phase 4: the pipeline's column map renames source columns before the
+//! checks, the column names a batch arrived with are kept (names only), and
+//! a batch that passes with many rejects is announced as `checks.degraded`.
+//! Trial runs read and write under their own prefix and are never announced
+//! as degraded.
 
-use cdq_common::pipeline::{Contract, WriteMode};
+use cdq_common::pipeline::{Contract, WriteMode, parse_column_map};
 use cdq_connectors::frames;
 use cdq_contracts::events::v1 as ev;
 use cdq_outbox::consumer::{Delivery, Handler};
 use cdq_outbox::events::{enqueue_event, enqueue_run_failed, envelope, read_envelope};
 use cdq_outbox::stages;
-use cdq_storage::{Storage, StorageError, staging_key, staging_prefix};
+use cdq_storage::{Storage, StorageError, batch_key, batch_prefix};
 use prost::Message;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -17,11 +23,22 @@ use crate::checks::{self, Outcome};
 pub struct StagedHandler {
     pool: PgPool,
     storage: Storage,
+    degraded_fraction: f64,
 }
 
 impl StagedHandler {
     pub fn new(pool: PgPool, storage: Storage) -> Self {
-        Self { pool, storage }
+        Self {
+            pool,
+            storage,
+            degraded_fraction: 0.1,
+        }
+    }
+
+    /// Sets the reject share at which a passing batch counts as degraded.
+    pub fn with_degraded_fraction(mut self, fraction: f64) -> Self {
+        self.degraded_fraction = fraction;
+        self
     }
 }
 
@@ -46,7 +63,8 @@ impl Handler for StagedHandler {
         let run_id = Uuid::parse_str(&event.run_id)?;
         let pipeline_id = Uuid::parse_str(&event.pipeline_id)?;
 
-        let verdict = match self.check(&event, &spec).await? {
+        let (checked, columns_seen) = self.check(&event, &spec).await?;
+        let verdict = match checked {
             Ok(outcome) => {
                 if outcome.reject_fraction() > spec.max_reject_fraction {
                     Verdict::Failed {
@@ -63,7 +81,7 @@ impl Handler for StagedHandler {
             },
         };
 
-        let passed_key = staging_key(&tenant, &event.run_id, "passed.parquet");
+        let passed_key = batch_key(&tenant, &event.run_id, &spec.run_kind, "passed.parquet");
         if let Verdict::Passed(outcome) = &verdict {
             let mut passed = outcome.passed.clone();
             let bytes = frames::to_parquet(&mut passed)?;
@@ -87,8 +105,8 @@ impl Handler for StagedHandler {
         };
         sqlx::query(
             "INSERT INTO batch_results (run_id, tenant_id, pipeline_id, table_name, rows_read, \
-             rows_passed, rows_rejected, passed, reason) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) \
-             ON CONFLICT (run_id) DO NOTHING",
+             rows_passed, rows_rejected, passed, reason, columns_seen, run_kind) \
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (run_id) DO NOTHING",
         )
         .bind(run_id)
         .bind(&tenant)
@@ -99,6 +117,8 @@ impl Handler for StagedHandler {
         .bind(rows_rejected)
         .bind(failed_reason.is_none())
         .bind(&failed_reason)
+        .bind(&columns_seen)
+        .bind(&spec.run_kind)
         .execute(&mut *tx)
         .await?;
         if let Some(outcome) = outcome {
@@ -142,6 +162,21 @@ impl Handler for StagedHandler {
                     rows_rejected,
                 };
                 enqueue_event(&mut tx, &env, stages::BATCH_PASSED, &out).await?;
+                if spec.run_kind != "trial"
+                    && rows_read > 0
+                    && rows_rejected as f64 / rows_read as f64 >= self.degraded_fraction
+                {
+                    let env = envelope(&tenant, &trace, &event.run_id, "degraded");
+                    let out = ev::ChecksDegraded {
+                        envelope: Some(env.clone()),
+                        run_id: event.run_id.clone(),
+                        pipeline_id: event.pipeline_id.clone(),
+                        target_table: spec.target_table.clone(),
+                        rows_read,
+                        rows_rejected,
+                    };
+                    enqueue_event(&mut tx, &env, stages::CHECKS_DEGRADED, &out).await?;
+                }
             }
             Verdict::Failed { reason, .. } => {
                 enqueue_run_failed(
@@ -173,7 +208,7 @@ impl Handler for StagedHandler {
                 // Nothing goes on to the lake; drop the staged files.
                 let _ = self
                     .storage
-                    .delete_prefix(&staging_prefix(&tenant, &event.run_id))
+                    .delete_prefix(&batch_prefix(&tenant, &event.run_id, &spec.run_kind))
                     .await;
             }
         }
@@ -209,15 +244,31 @@ impl Handler for StagedHandler {
 
 impl StagedHandler {
     /// Reads the staged batch and runs the checks. `Ok(Err(reason))` means the
-    /// batch can never pass; `Err` means try again later.
+    /// batch can never pass; `Err` means try again later. Also returns the
+    /// column names the batch arrived with, when it could be read.
     async fn check(
         &self,
         event: &ev::BatchStaged,
         spec: &ev::PipelineSpec,
+    ) -> anyhow::Result<(Result<Outcome, String>, Vec<String>)> {
+        let mut seen = Vec::new();
+        let result = self.check_inner(event, spec, &mut seen).await?;
+        Ok((result, seen))
+    }
+
+    async fn check_inner(
+        &self,
+        event: &ev::BatchStaged,
+        spec: &ev::PipelineSpec,
+        seen: &mut Vec<String>,
     ) -> anyhow::Result<Result<Outcome, String>> {
         let write_mode: WriteMode = match spec.write_mode.parse() {
             Ok(m) => m,
             Err(e) => return Ok(Err(e)),
+        };
+        let column_map = match parse_column_map(&spec.column_map_json) {
+            Ok(m) => m,
+            Err(e) => return Ok(Err(format!("the pipeline's column map is not valid: {e}"))),
         };
         let contract = match Contract::from_parts(
             &spec.columns_json,
@@ -235,10 +286,12 @@ impl StagedHandler {
             }
             Err(e) => return Err(e.into()),
         };
-        let raw = match frames::from_parquet(bytes) {
+        let mut raw = match frames::from_parquet(bytes) {
             Ok(df) => df,
             Err(e) => return Ok(Err(format!("the staged batch cannot be read: {e}"))),
         };
+        *seen = checks::column_names(&raw);
+        checks::apply_column_map(&mut raw, &column_map)?;
         let pk = spec.primary_key.clone();
         let result =
             tokio::task::spawn_blocking(move || checks::evaluate(&raw, &contract, write_mode, &pk))

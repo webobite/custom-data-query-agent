@@ -1,0 +1,15 @@
+[package]
+name = "cdq-sqlguard"
+description = "Checks model-written SQL before it runs: one SELECT, approved tables, columns and functions only, a row cap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+sqlparser.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -734,10 +734,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "cdq-agents"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-nats",
+ "async-trait",
+ "cdq-ask",
+ "cdq-common",
+ "cdq-connectors",
+ "cdq-contracts",
+ "cdq-outbox",
+ "cdq-quality",
+ "chrono",
+ "polars",
+ "prost",
+ "prost-types",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "cdq-allinone"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cdq-agents",
+ "cdq-ask",
  "cdq-catalog",
  "cdq-common",
  "cdq-gateway",
@@ -747,6 +779,31 @@ dependencies = [
  "cdq-query",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cdq-ask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "cdq-common",
+ "cdq-contracts",
+ "cdq-query",
+ "cdq-sqlguard",
+ "chrono",
+ "prost",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -775,6 +832,19 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "cdq-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -848,8 +918,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "async-trait",
  "axum",
  "bytes",
+ "cdq-ask",
  "cdq-common",
  "cdq-contracts",
  "cdq-query",
@@ -860,6 +932,7 @@ dependencies = [
  "http",
  "http-body-util",
  "metrics",
+ "prost",
  "prost-types",
  "rand 0.9.5",
  "serde",
@@ -976,6 +1049,7 @@ dependencies = [
  "anyhow",
  "cdq-common",
  "cdq-contracts",
+ "cdq-sqlguard",
  "chrono",
  "duckdb",
  "serde_json",
@@ -985,6 +1059,14 @@ dependencies = [
  "tokio-stream",
  "tonic",
  "tracing",
+]
+
+[[package]]
+name = "cdq-sqlguard"
+version = "0.1.0"
+dependencies = [
+ "sqlparser",
+ "thiserror",
 ]
 
 [[package]]

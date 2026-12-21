@@ -1,7 +1,7 @@
 //! The gateway: the only service reachable from outside.
 //!
 //! It checks API keys, scopes and rate limits, serves the HTTP API and calls
-//! the query, catalog and quality services over gRPC with a short-lived signed token
+//! the query, catalog, quality, ask and agents services over gRPC with a short-lived signed token
 //! that names the tenant and the caller.
 
 mod auth;
@@ -9,6 +9,7 @@ mod error;
 mod limits;
 mod model;
 mod pipelines;
+mod repairs;
 mod routes;
 pub mod settings;
 
@@ -21,6 +22,8 @@ use axum::Router;
 use axum::routing::{get, post};
 use cdq_common::AuthContext;
 use cdq_common::internal_auth::InternalKey;
+use cdq_contracts::agents::v1::agents_service_client::AgentsServiceClient;
+use cdq_contracts::ask::v1::ask_service_client::AskServiceClient;
 use cdq_contracts::catalog::v1::catalog_service_client::CatalogServiceClient;
 use cdq_contracts::quality::v1::quality_service_client::QualityServiceClient;
 use cdq_contracts::query::v1::query_service_client::QueryServiceClient;
@@ -47,10 +50,14 @@ pub struct AppState {
     pub settings: Settings,
     auth: Authenticator,
     limiter: Limiter,
+    /// A second, tighter limit for questions, per key.
+    ask_limiter: Limiter,
     key: InternalKey,
     query: QueryServiceClient<Channel>,
     catalog: Option<CatalogServiceClient<Channel>>,
     quality: Option<QualityServiceClient<Channel>>,
+    ask: Option<AskServiceClient<Channel>>,
+    agents: Option<AgentsServiceClient<Channel>>,
     pool: Option<PgPool>,
 }
 
@@ -89,17 +96,32 @@ impl AppState {
         target: Option<&str>,
         ip: Option<String>,
     ) {
+        self.audit_detail(ctx, action, target, ip, serde_json::json!({}))
+            .await;
+    }
+
+    /// Records an action with details, such as a question and the SQL that
+    /// answered it. Best effort, as [`Self::audit`].
+    async fn audit_detail(
+        &self,
+        ctx: &AuthContext,
+        action: &str,
+        target: Option<&str>,
+        ip: Option<String>,
+        detail: serde_json::Value,
+    ) {
         tracing::info!(tenant = %ctx.tenant_id, actor = %ctx.subject, action, target, "audit");
         if let Some(pool) = &self.pool {
             let result = sqlx::query(
-                "INSERT INTO audit_log (tenant_id, actor, action, target, source_ip) \
-                 VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO audit_log (tenant_id, actor, action, target, source_ip, detail) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(&ctx.tenant_id)
             .bind(&ctx.subject)
             .bind(action)
             .bind(target)
             .bind(ip)
+            .bind(detail)
             .execute(pool)
             .await;
             if let Err(err) = result {
@@ -143,6 +165,18 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         .map(|url| channel(url, settings.grpc_timeout_ms).map(QualityServiceClient::new))
         .transpose()?;
 
+    let ask = settings
+        .ask_url
+        .as_deref()
+        .map(|url| channel(url, settings.grpc_timeout_ms).map(AskServiceClient::new))
+        .transpose()?;
+
+    let agents = settings
+        .agents_url
+        .as_deref()
+        .map(|url| channel(url, settings.grpc_timeout_ms).map(AgentsServiceClient::new))
+        .transpose()?;
+
     let auth = Authenticator::new(&settings, pool.clone());
     if !auth.keys_required() {
         tracing::warn!(
@@ -157,14 +191,22 @@ pub async fn build_state(settings: Settings, key: InternalKey) -> anyhow::Result
         settings.rate_burst,
         settings.trust_proxy_headers,
     );
+    let ask_limiter = Limiter::new(
+        settings.ask_rate_per_minute,
+        settings.ask_rate_burst,
+        settings.trust_proxy_headers,
+    );
     Ok(Arc::new(AppState {
         settings,
         auth,
         limiter,
+        ask_limiter,
         key,
         query,
         catalog,
         quality,
+        ask,
+        agents,
         pool,
     }))
 }
@@ -179,6 +221,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/schema", get(routes::schema))
         .route("/v1/query", post(routes::query))
         .route("/v1/schema", get(routes::schema))
+        .route("/v1/ask", post(routes::ask))
+        .route("/v1/audit", get(routes::list_audit))
         .route("/v1/sources", post(routes::create_source))
         .route(
             "/v1/pipelines",
@@ -201,6 +245,30 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/dead-letters", get(routes::list_dead_letters))
         .route("/v1/alerts", get(routes::list_alerts))
         .route("/v1/schedules/run-due", post(routes::run_due))
+        .route("/v1/whoami", get(repairs::whoami))
+        .route("/v1/runs/{run_id}/checks", get(repairs::run_checks))
+        .route(
+            "/v1/pipelines/{pipeline_id}/trials",
+            post(repairs::start_trial),
+        )
+        .route(
+            "/v1/pipelines/{pipeline_id}/versions",
+            get(repairs::list_versions),
+        )
+        .route("/v1/incidents", get(repairs::list_incidents))
+        .route("/v1/incidents/{incident_id}", get(repairs::get_incident))
+        .route(
+            "/v1/incidents/{incident_id}/approve",
+            post(repairs::approve_incident),
+        )
+        .route(
+            "/v1/incidents/{incident_id}/reject",
+            post(repairs::reject_incident),
+        )
+        .route(
+            "/v1/agents/settings",
+            get(repairs::get_settings).put(repairs::put_settings),
+        )
         .route("/metrics", get(routes::metrics))
         .fallback(routes::not_found)
         .method_not_allowed_fallback(routes::method_not_allowed)
@@ -278,6 +346,7 @@ pub async fn serve(
         loop {
             tick.tick().await;
             sweeper.limiter.sweep();
+            sweeper.ask_limiter.sweep();
         }
     });
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();

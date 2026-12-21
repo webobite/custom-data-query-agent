@@ -51,6 +51,10 @@ pub struct Settings {
     pub max_connections: u32,
     /// `NATS_URL` and friends. Without them the service only serves rejects.
     pub nats: Option<NatsSettings>,
+    /// `QUALITY_DEGRADED_FRACTION`, default 0.1 (Phase 4): a batch that
+    /// passes with at least this share of rows rejected is announced as
+    /// `checks.degraded`, so the repair agents can look at it. 1 turns it off.
+    pub degraded_fraction: f64,
 }
 
 impl Settings {
@@ -61,6 +65,14 @@ impl Settings {
                 .ok_or_else(|| anyhow::anyhow!("DATABASE_URL is required for quality"))?,
             max_connections: env_parse("DB_MAX_CONNECTIONS", 5)?,
             nats: NatsSettings::from_env("cdq-quality"),
+            degraded_fraction: {
+                let f: f64 = env_parse("QUALITY_DEGRADED_FRACTION", 0.1)?;
+                anyhow::ensure!(
+                    f > 0.0 && f <= 1.0,
+                    "QUALITY_DEGRADED_FRACTION must be above 0 and at most 1"
+                );
+                f
+            },
         })
     }
 }
@@ -94,7 +106,10 @@ pub async fn serve(
                 CONSUMER,
                 "batch.staged.>",
             )?;
-            let handler = Arc::new(StagedHandler::new(pool.clone(), storage));
+            let handler = Arc::new(
+                StagedHandler::new(pool.clone(), storage)
+                    .with_degraded_fraction(settings.degraded_fraction),
+            );
             tasks.push(tokio::spawn(run_consumer(js, consumer, handler, stop_rx)));
         }
         None => tracing::warn!("NATS_URL is not set: batches are not checked until it is"),

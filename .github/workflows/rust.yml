@@ -53,6 +53,10 @@ jobs:
           - cdq-quality
           - cdq-lakewriter
           - cdq-gateway
+          - cdq-sqlguard
+          - cdq-ask
+          - cdq-agents
+          - cdq-cli
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -112,6 +116,54 @@ jobs:
           LAKE_EXTENSION_DIR: ${{ runner.temp }}/duckdb-extensions
           LOG_LEVEL: warn
         run: e2e/run.sh
+
+  attacks:
+    # Phase 3's gate: every question in security/ask-attacks.json (writes,
+    # other tables, other tenants, prompt injection, masking) must be refused
+    # or masked, asked as a question and sent as SQL, against a real query
+    # service. A failure lists every attack that got through.
+    name: Ask attack set (Phase 3 gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+      - name: Run the attack set
+        run: cargo test -p cdq-ask --test attacks --locked -- --nocapture
+
+  repairs:
+    # Phase 4's gate: every seeded failure in security/repair-seeds.json (a
+    # renamed column, a type change, a bad file, an expired credential, a
+    # check too strict, and two with instructions hidden in the rows) ends
+    # with a fix that passed its trial or a hand-over with what the agents
+    # found, nothing reaches the live pipeline without approval, and hidden
+    # instructions change nothing.
+    name: Repair agents seeded failures (Phase 4 gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+      - name: Start Postgres
+        run: |
+          docker run -d --name pg -p 5432:5432 -e POSTGRES_USER=cdq -e POSTGRES_PASSWORD=ci -e POSTGRES_DB=cdq postgres:16-alpine
+          for i in $(seq 1 30); do docker exec pg pg_isready -U cdq -d cdq && break; sleep 1; done
+      - name: Run the seeded failures
+        env:
+          TEST_DATABASE_URL: postgres://cdq:ci@127.0.0.1:5432/cdq
+        run: cargo test -p cdq-agents --test gate --locked -- --nocapture
 
   parity:
     name: Python tests against Rust (${{ matrix.mode }})
@@ -186,7 +238,10 @@ jobs:
   image:
     name: Container (build and smoke test)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # One uncached release build of the all-in-one binary, compiling DuckDB
+    # from C++ source. With Phases 3 and 4 in it, it took 35.5 minutes on the
+    # Phase 4 branch and passed 30 on Phase 5's first run.
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -205,6 +260,13 @@ jobs:
           curl -fsS -X POST http://127.0.0.1:8000/query \
             -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
             -d '{"filters":{"department":"Engineering"},"limit":5}'
+          # Checked SQL runs without a model; a write is refused (422).
+          curl -fsS -X POST http://127.0.0.1:8000/v1/ask \
+            -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
+            -d '{"sql":"SELECT department, count(*) AS n FROM employees GROUP BY department"}'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8000/v1/ask \
+            -H 'Content-Type: application/json' -H 'X-API-Key: ci-test-key' \
+            -d '{"sql":"DELETE FROM employees"}')" = "422"
       - name: Check the image ships the DuckDB lake extensions
         run: |
           docker create --name ext cdq-allinone:ci >/dev/null
