@@ -1,7 +1,7 @@
 //! Small helpers for reading settings from the environment.
 //!
 //! Every setting a service reads is listed in its own `Settings` type and in
-//! `docs/rust-services.md`. Providers (Postgres host, NATS host, later the
+//! `docs/configuration.md`. Providers (Postgres host, NATS host, later the
 //! object store and the model) are chosen by URL and settings only, so moving
 //! from Render or Synadia to AWS or GCP changes configuration, not code.
 

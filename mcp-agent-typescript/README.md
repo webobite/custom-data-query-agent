@@ -7,7 +7,7 @@
 > with `--local-model`. Build it with `cargo build --release -p cdq-cli`.
 > This folder stays for now so existing setups keep working, and its CI
 > checks still run; it gets security fixes only. See
-> [The CLI](../docs/rust-services.md#the-cli).
+> [The CLI](../docs/ask.md#the-cli).
 
 A powerful TypeScript-based CLI application that allows querying data using natural language, powered by Ollama's local LLM. This application provides an intuitive interface for interacting with CSV data through natural language queries, with a Python FastAPI backend for data processing.
 
@@ -225,7 +225,7 @@ We follow [Conventional Commits](https://www.conventionalcommits.org/):
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License - see the [LICENSE](../LICENSE) file for details.
 
 ## 🙏 Acknowledgments
 
@@ -256,4 +256,4 @@ The application works with employee data containing the following fields:
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License - see the [LICENSE](../LICENSE) file for details.
