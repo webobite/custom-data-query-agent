@@ -1,322 +1,161 @@
-# Natural Language Query Agent
+# Custom Data Query Agent
 
-A powerful TypeScript-based CLI application that allows querying data using natural language, powered by Ollama's local LLM. This application provides an intuitive interface for interacting with CSV data through natural language queries, with a Python FastAPI backend for data processing.
+A data pipeline and query service written in Rust. It loads data from files,
+buckets, Postgres databases and REST APIs, checks every row, stores the result
+as versioned tables, and lets people ask questions about the data in plain
+language. Every question becomes one SQL `SELECT` that a SQL guard checks
+before it runs read-only.
 
-> **The TypeScript CLI is deprecated.** The Rust CLI `cdq` (in `crates/cli`)
-> replaces it and reads the same `QUERY_SERVER_URL` and `QUERY_API_KEY`
-> settings. Build it with `cargo build --release -p cdq-cli`. The TypeScript
-> CLI stays in `mcp-agent-typescript/` for now and still works against both
-> servers. See [The CLI](docs/rust-services.md#the-cli).
+The services are small Rust programs that talk over gRPC and NATS. They run
+as separate processes that scale on their own, or together as one binary on a
+single small machine. The database, storage, model and tenancy mode are all
+chosen by configuration.
 
-## ✨ Features
+## What it does
 
-- **Natural Language Processing**: Convert plain English queries into structured database filters using Ollama's LLM
-- **Advanced Querying**: Supports complex queries with multiple conditions, ranges, and sorting
-- **RESTful API**: FastAPI backend with proper error handling and response formatting
-- **Type Safety**: Full TypeScript support with proper type definitions
-- **Rich Output**: Beautifully formatted tables with syntax highlighting
-- **Robust Error Handling**: Comprehensive error handling and user feedback
-- **Case-Insensitive Matching**: Smart filtering that handles case variations in text fields
-- **Extensible Architecture**: Modular design for easy extension
+- **Pipelines.** Register a source and a pipeline, and each run reads the
+  source, types and checks the rows, and commits the passing rows to a
+  [DuckLake](https://ducklake.select/) table (Parquet files, with the table
+  versions kept in Postgres). Runs land exactly once, even when a service
+  stops part way.
+- **Incremental loads and schedules.** Postgres and REST sources read only
+  what is new since the last committed run. Pipelines run on a cron schedule,
+  retry when a source is unreachable, and can backfill a range.
+- **Questions in plain language.** `POST /v1/ask` has a model (a local Ollama
+  or any OpenAI-style API) write SQL. The SQL guard refuses anything but a
+  safe `SELECT`, personal columns are masked for non-admin keys, and every
+  question is written to an audit log.
+- **Repair agents.** When a run fails, agents find the cause (a renamed
+  column, a type change, a check that is too strict), try a config fix on a
+  copy of the table, and wait for an admin to approve it. Every claim they
+  make cites evidence in an append-only ledger.
+- **Operations.** Dead letters, alerts to a webhook, table rollbacks,
+  Prometheus metrics and OpenTelemetry traces.
+- **Access.** Per-user API keys with scopes, sign-in through an OpenID
+  Connect provider such as Keycloak, single-team or multi-tenant mode, and
+  rate limits per key and per tenant.
+- **Web UI.** `/ui/` shows repair incidents and the evidence behind each fix.
 
-## 🚀 Prerequisites
-
-1. **Node.js 18 or higher**
-2. **Ollama** installed and running locally
-3. **Python 3.12+** with pip (the server's dependencies are pinned in `mcp-server-python/requirements.txt`)
-4. **Docker** (optional) to run the server as a container
-
-## 🛠️ Setup
-
-1. **Clone the repository** (if you haven't already):
-   ```bash
-   git clone <repository-url>
-   cd custom-data-query-agent
-   ```
-
-2. **Set up the Python backend**:
-   ```bash
-   cd mcp-server-python
-   pip install -r requirements.txt
-   ```
-
-3. **Set up the TypeScript frontend**:
-   ```bash
-   cd ../mcp-agent-typescript
-   npm install
-   npm run build
-   ```
-
-4. **Set up Ollama**:
-   - Install Ollama by following the instructions at: [https://ollama.ai/](https://ollama.ai/)
-   - Start the Ollama server in a separate terminal:
-     ```bash
-     ollama serve
-     ```
-   - Pull the required model (llama3 is recommended):
-     ```bash
-     ollama pull llama3
-     ```
-
-## 🏃‍♂️ Running the Application
-
-1. **Start the Python backend server**:
-   ```bash
-   cd mcp-server-python
-   uvicorn main:app --reload
-   ```
-   The server will start on `http://localhost:8000`
-
-2. **Start the TypeScript application** in a new terminal:
-   ```bash
-   cd mcp-agent-typescript
-   npm run dev
-   ```
-   Or for production:
-   ```bash
-   npm start
-   ```
-
-3. **Enter your natural language queries** at the prompt. For example:
-   ```
-   > Show me all employees in Engineering
-   > Find people with more than 100 project hours
-   > List all employees in Marketing
-   > Show employees with project hours between 50 and 150
-   ```
-
-4. **Useful commands**:
-   - `help` - Show help information
-   - `next` (or `more`) - Show the next page of the last results
-   - `exit` - Quit the application
-
-## 📚 Query Examples
-
-Here are some example queries you can try:
-
-- Basic filtering:
-  ```
-  > Show me all employees in the Engineering department
-  > Find people with the role "Senior Developer"
-  > List all active employees
-  ```
-
-- Numeric ranges:
-  ```
-  > Show employees with 20-40 project hours
-  > Find people with more than 30 project hours
-  > List employees with less than 10 project hours
-  ```
-
-- Date ranges:
-  ```
-  > Show employees who joined after January 2023
-  > Find people who joined between 2022 and 2023
-  ```
-
-- Sorting and limiting:
-  ```
-  > Show the top 5 employees by project hours
-  > List employees sorted by name in descending order
-  > Show the 10 most recent hires
-  ```
-
-- Combined queries:
-  ```
-  > Find active employees in Engineering with more than 20 project hours
-  > Show me managers in the Sales department who joined in the last year
-  ```
-
-- Text search:
-  ```
-  > Anyone mentioning analytics
-  ```
-
-## 🧩 Project Structure
+## Architecture
 
 ```
-custom-data-query-agent/
-├── mcp-agent-typescript/    # TypeScript CLI (deprecated; replaced by crates/cli)
-│   ├── src/
-│   │   ├── config/         # Configuration files
-│   │   │   └── llmConfig.ts  # LLM model configuration
-│   │   ├── services/         # Service layer
-│   │   │   ├── nlpService.ts        # Natural language processing
-│   │   │   └── queryServiceClient.ts # API client for the backend
-│   │   └── index.ts          # Main application entry point
-│   └── package.json
-│
-├── mcp-server-python/      # Python FastAPI backend (the deployed server today)
-│   ├── data/               # Sample data files
-│   ├── main.py             # FastAPI application
-│   └── requirements.txt    # Python dependencies
-│
-├── proto/, crates/, services/  # Rust rebuild: gateway, query, ask, catalog and pipeline services, the cdq CLI
-├── security/ask-attacks.json   # Attack questions /v1/ask must refuse (checked in CI)
-├── security/repair-seeds.json  # Seeded failures the repair agents must handle (checked in CI)
-├── parity/                 # Runs the Python tests against the Rust services
-└── docker/, docker-compose.yml # Rust images and the local stack
+          cdq CLI, curl, /ui  (API keys or OIDC tokens)
+                         |
+                         v  HTTP
+                    +---------+   gRPC    +-------+   HTTP   +----------------------+
+                    | gateway | --------> |  ask  | -------> | Ollama or an         |
+                    +---------+           +-------+          | OpenAI-style API     |
+                     |  |  |  |               | gRPC         +----------------------+
+         +-----------+  |  |  +----------+    v
+         v              v  v             v  +-------+
+    +---------+  +---------+  +--------+    | query |  DuckDB, read-only
+    | catalog |  | quality |  | agents |    +-------+
+    +---------+  +---------+  +--------+
+         | outbox      ^           ^ (events; calls the gateway with its own key)
+         v             |           |
+   NATS JetStream:  run.requested -> ingest -> batch.staged -> quality -> batch.passed -> lakewriter
+                                                                                            |
+                                                  DuckLake tables (Parquet files + Postgres catalog)
 ```
 
-### Rust rebuild (in progress)
+Only the gateway is reachable from outside. It checks the caller, then signs
+a short-lived internal token for each gRPC call. Pipeline steps hand work to
+each other through NATS events written with a transactional outbox. See
+[Architecture](docs/architecture.md) for the full picture.
 
-The Rust services are being built beside the Python server, phase by phase.
-Phase 0 adds a gateway that serves the same API, a DuckDB query service, a
-Postgres catalog, NATS events through an outbox, per-user API keys and an
-all-in-one binary. Phases 1 and 2 add the data pipeline. Phase 3 adds
-`POST /v1/ask` (questions in plain language, checked by a SQL guard, with
-personal columns masked and every question audited) and the Rust CLI. Phase 4
-adds repair agents that find why a run failed, try a config fix on a copy of
-the table and wait for an admin to approve it. Phase 5 runs each service on
-its own with autoscaling rules (Kubernetes and Render files), per-tenant
-limits, a result cache, sign-in through an OpenID Connect provider, a web
-page at `/ui/` that shows each fix's evidence chain, and a stage 1 load test
-in CI. See [docs/rust-services.md](docs/rust-services.md) for how
-to run them, every setting, and the setup that is yours to do.
+| Service | What it does |
+| --- | --- |
+| `gateway` | The public HTTP API: API keys, sign-in, scopes, rate limits, the web UI |
+| `query` | Runs filters and checked SQL with DuckDB, with per-tenant limits and a result cache |
+| `ask` | Turns a question into SQL with a model, checks it with the SQL guard, runs it through `query` |
+| `catalog` | Sources, pipelines, schedules, runs, retries, alerts and dead letters |
+| `ingest` | Reads a source through its connector and stages the rows as Parquet |
+| `quality` | Types the columns, runs the checks with Polars, keeps rejected rows |
+| `lakewriter` | Commits passing rows to DuckLake once per run; table rollbacks |
+| `agents` | Repair agents: triage, investigator, fixer and reviewer |
+| `allinone` | Every service in one process, for one small machine |
 
-## 🔧 Configuration
+## Quick start
 
-Everything is set with environment variables. Nothing secret lives in the code.
+You need Rust 1.95 or newer. Docker is needed for the full stack.
 
-### CLI agent (`mcp-agent-typescript`)
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `QUERY_SERVER_URL` | `http://localhost:8000` | Base URL of the query server (use `https://` for a deployed server) |
-| `QUERY_API_KEY` | not set | Sent as `X-API-Key`; must match the server's `API_KEY` |
-| `OLLAMA_URL` | `http://localhost:11434` | Ollama server |
-| `OLLAMA_MODEL` | `llama3` | Ollama model |
-| `DEBUG_QUERY_AGENT` | not set | Set to `1` to print prompts, model output and request bodies |
+Run everything in one process, with no database (it serves the sample data):
 
-### Query server (`mcp-server-python`)
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `API_KEY` | not set | When set, `POST /query` requires the `X-API-Key` header. Always set it when the server is reachable from the internet |
-| `DATA_FILE_PATH` | `data/sample_data.csv` | CSV file to serve |
-| `ALLOWED_ORIGINS` | empty | Comma-separated browser origins allowed by CORS (`*` is ignored) |
-| `DOCS_ENABLED` | `true` | Serve `/docs` and `/openapi.json` |
-| `LOG_LEVEL` | `INFO` | Python log level |
-| `PORT` | `8000` | Port inside the container |
-
-### Endpoints
-- `GET /health` reports `{"status":"ok","records":N}` (no key needed)
-- `GET /schema` lists columns, known departments, statuses and roles, and the date and hours ranges. The CLI loads it at start-up and gives these values and today's date to the model, so "eng" maps to "Engineering" and "last year" resolves to a real date
-- `POST /query` takes `{filters, ranges, search, sort, limit, offset}`; unknown fields are rejected with 422. `search` matches text in name, department, role and status. The response's `metadata` has `total_matches` and `has_more`
-
-## 🚢 CI/CD and deployment
-
-GitHub Actions in `.github/workflows`:
-- **CI** (every push and pull request): ruff lint and format check, pytest, `pip-audit`, TypeScript type-check, build and tests, `npm audit`, and a Docker build with a smoke test.
-- **Rust** (every push and pull request): rustfmt, clippy, tests per crate with Postgres and NATS, the Python suite run against the Rust gateway (separate services and all-in-one), `cargo deny`, `cargo audit`, protobuf lint and breaking-change check, the `/v1/ask` attack set, and an image build with a smoke test.
-- **CodeQL**: static security analysis for Python, TypeScript and Rust.
-
-Every action is pinned to a full commit SHA; Dependabot keeps the pins, Cargo, pip, npm and Docker dependencies current.
-- **Deploy** (after CI passes on `main`, or by hand): publishes the server image to `ghcr.io/<owner>/custom-data-query-agent/query-server` and triggers a Render deploy through the `RENDER_DEPLOY_HOOK_URL` secret, then waits for `/health` at the `RENDER_SERVICE_URL` variable.
-
-`render.yaml` describes a free Render web service built from `mcp-server-python/Dockerfile`, with a generated `API_KEY`.
-
-Run the server in Docker locally:
 ```bash
-docker build -t query-server mcp-server-python
-docker run -p 8000:8000 -e API_KEY=change-me query-server
+cargo run --bin cdq-allinone            # http://localhost:8000
+curl localhost:8000/health
 ```
 
-## 🔒 Security
+Run the full stack with Postgres, NATS and every service:
 
-- The model's output is never executed. The CLI validates it against a whitelist (`queryValidator.ts`) and the server validates it again with strict Pydantic models.
-- Text filters are compared as plain text (no regular expressions, no SQL, no eval).
-- Optional API-key auth, request size limits, bounded `limit`/`offset`, generic error messages and security headers.
-- The container runs as a non-root user.
-
-## 🐛 Debugging
-
-### Frontend Debugging
 ```bash
-# Enable debug logging
-DEBUG=* npm start
-
-# Or run in development mode with auto-reload
-npm run dev
+cp .env.example .env                    # set INTERNAL_TOKEN_SECRET (openssl rand -hex 32)
+docker compose up --build               # gateway on http://localhost:8000
+docker compose exec gateway /app/service keys create --user you --scopes read,run,admin
 ```
 
-### Backend Debugging
+Load the sample pipeline and ask a question with the CLI:
+
 ```bash
-# Run server with debug logging
-cd mcp-server-python
-uvicorn main:app --reload --log-level debug
-
-# Or run with Python directly for more control
-python -m uvicorn main:app --reload --log-level debug
+CDQ_API_KEY=your-key pipelines/sample/create.sh
+cargo build --release -p cdq-cli
+CDQ_API_KEY=your-key target/release/cdq ask "How many people work in each department?"
 ```
 
-### Common Issues
-1. **Ollama not running**: Ensure Ollama server is running with `ollama serve`
-2. **Python dependencies**: Run `pip install -r requirements.txt` if you get import errors
-3. **Port conflicts**: Check if port 8000 is available for the Python server
-4. **CORS issues**: Ensure the frontend is making requests to the correct backend URL
+Questions need a model. With none set up, `cdq sql "SELECT ..."` and
+`POST /v1/query` still work. See [Getting started](docs/getting-started.md)
+for every way to run it, the tests, and the sample pipeline.
 
-## 🤝 Contributing
+## Documentation
 
-We welcome contributions! Here's how to get started:
+| Page | What it covers |
+| --- | --- |
+| [Getting started](docs/getting-started.md) | Running locally, the sample pipeline, running the tests |
+| [Architecture](docs/architecture.md) | Services, contracts, events, exactly-once runs, tenancy and scaling |
+| [API reference](docs/api.md) | Authentication, scopes, API keys and every route |
+| [Pipelines and operations](docs/pipelines.md) | Sources, columns, checks, schedules, retries, alerts, rollbacks, metrics |
+| [Questions and the CLI](docs/ask.md) | `POST /v1/ask`, the SQL guard, masking, models, the `cdq` CLI |
+| [Repair agents](docs/repair-agents.md) | How failed runs are diagnosed and fixed, and the safety rules |
+| [Sign-in and the web UI](docs/sign-in-and-ui.md) | OpenID Connect, Keycloak locally, the `/ui/` page |
+| [Configuration](docs/configuration.md) | Every environment variable, with defaults |
+| [Deployment and CI/CD](docs/deployment.md) | Workflows, hosting options, the load test, setup that is yours to do |
+| [Security](docs/security.md) | Trust boundaries, secrets, attack sets and dependency checks |
+| [Legacy Python server and TypeScript CLI](docs/legacy.md) | The original app, still in the repository |
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Make your changes
-4. Run tests and ensure code quality:
-   ```bash
-   # TypeScript (in mcp-agent-typescript)
-   npm run typecheck
-   npm test
+## Status
 
-   # Python (in mcp-server-python)
-   pip install -r requirements-dev.txt
-   ruff check . && ruff format --check .
-   pytest
-   ```
-5. Commit your changes with a clear message (`git commit -m 'feat: add amazing feature'`)
-6. Push to the branch (`git push origin feature/amazing-feature`)
-7. Open a Pull Request
+All six phases of the Rust rebuild (0 to 5) are on `main`. Two things are
+still to come:
 
-### Commit Message Guidelines
-We follow [Conventional Commits](https://www.conventionalcommits.org/):
-- `feat:` for new features
-- `fix:` for bug fixes
-- `docs:` for documentation changes
-- `style:` for formatting changes
-- `refactor:` for code changes that neither fix bugs nor add features
-- `test:` for adding tests
-- `chore:` for maintenance tasks
+- **Deployment still ships the Python server.** The `Deploy` workflow and
+  `render.yaml` build `mcp-server-python`. Moving Render to the Rust image is
+  a separate step. See [Deployment](docs/deployment.md).
+- **The query service still serves one CSV file** (`DATA_FILE_PATH`).
+  Pipelines write to DuckLake tables, but `/v1/query` and `/v1/ask` don't read
+  those tables yet. Use `cdq-lakewriter inspect` to look at a lake table.
 
-## 📄 License
+## Repository layout
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+```
+proto/cdq/                    gRPC and event contracts (checked by buf in CI)
+crates/                       shared libraries: contracts, common, outbox, storage,
+                              connectors, sqlguard, the cdq CLI, the load tester
+services/                     gateway, query, ask, catalog, ingest, quality,
+                              lakewriter, agents, allinone
+docker/, docker-compose.yml   one image recipe for every service, and the local stack
+deploy/                       Kubernetes stage 1 overlay with KEDA, Render Blueprint, Keycloak realm
+pipelines/sample/             the sample CSV as a first pipeline
+e2e/, parity/, loadtest/      end-to-end check, Python suite against Rust, stage 1 load test
+security/                     attack questions and seeded failures checked in CI
+mcp-server-python/            the original FastAPI server (still the deployed one)
+mcp-agent-typescript/         the original TypeScript CLI (deprecated)
+```
 
-## 🙏 Acknowledgments
+## Contributing
 
-- [Ollama](https://ollama.ai/) for the powerful local LLM
-- [Node.js](https://nodejs.org/) and [TypeScript](https://www.typescriptlang.org/) for the runtime and type safety
-- [Chalk](https://github.com/chalk/chalk) for beautiful terminal output
-- [Table](https://github.com/gajus/table) for formatted table output
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test and open a pull
+request.
 
-## 🚀 Example Queries
+## License
 
-### Basic Queries
-- "Show me all employees in Engineering"
-- "Find people with more than 100 project hours"
-- "List all employees in Marketing"
-
-### Advanced Queries
-- "Show engineers with project hours between 50 and 150"
-- "List employees sorted by project hours (highest first)"
-- "Find people in Engineering with more than 100 project hours"
-
-## 📊 Data Model
-
-The application works with employee data containing the following fields:
-- `id`: Unique identifier (number)
-- `name`: Employee name (string)
-- `department`: Department name (string)
-- `project_hours`: Number of hours worked on projects (number)
-
-## 📄 License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+MIT. See [LICENSE](LICENSE).
