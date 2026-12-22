@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.svg" width="140" alt="Pipewright logo: a hex nut holding a pipe with data flowing through it">
+</p>
+
 # Pipewright
 
 Pipewright is a data pipeline and query service written in Rust. (A wright
