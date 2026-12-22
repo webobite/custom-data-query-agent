@@ -74,19 +74,19 @@ async-nats = "0.53.0"
 polars = { version = "=0.55.2", default-features = false, features = ["lazy", "csv", "parquet", "dtype-date", "dtype-datetime", "is_in", "is_unique", "concat_str", "strings", "temporal", "cum_agg"] }
 # One API for local files, Amazon S3 (and S3-compatible stores) and Google
 # Cloud Storage.
-object_store = { version = "=0.14.2", default-features = false, features = ["aws", "gcp", "fs"] }
+object_store = { version = "=0.14.3", default-features = false, features = ["aws", "gcp", "fs"] }
 
 # SQL parsing for the guard on model-written SQL. The same version Polars
 # already brings in, with its tree visitors.
-sqlparser = { version = "0.62.0", features = ["visitor"] }
+sqlparser = { version = "0.64.0", features = ["visitor"] }
 
 # Security
 argon2 = "0.6.0"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
 governor = "0.10.4"
 subtle = "2.6"
-sha2 = "0.10"
-rand = "0.9"
+sha2 = "0.11"
+rand = "0.10"
 
 # Serialization, errors, config, logging
 serde = { version = "1", features = ["derive"] }
