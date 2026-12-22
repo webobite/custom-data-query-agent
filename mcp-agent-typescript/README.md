@@ -38,7 +38,7 @@ A powerful TypeScript-based CLI application that allows querying data using natu
 1. **Clone the repository** (if you haven't already):
    ```bash
    git clone <repository-url>
-   cd custom-data-query-agent
+   cd pipewright
    ```
 
 2. **Set up the Python backend**:
@@ -136,7 +136,7 @@ Here are some example queries you can try:
 ## 🧩 Project Structure
 
 ```
-custom-data-query-agent/
+pipewright/
 ├── mcp-agent-typescript/    # TypeScript frontend
 │   ├── src/
 │   │   ├── config/         # Configuration files

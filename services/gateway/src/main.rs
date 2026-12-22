@@ -14,7 +14,7 @@ use cdq_gateway::Settings;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "cdq-gateway", version, about = "The custom data query gateway")]
+#[command(name = "cdq-gateway", version, about = "The Pipewright gateway")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

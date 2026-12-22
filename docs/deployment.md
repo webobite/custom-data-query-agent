@@ -50,7 +50,7 @@ pull requests and once a week.
 ### `deploy.yml`
 
 After CI passes on a push to `main` (or by hand), it publishes the **Python
-server** image to `ghcr.io/<owner>/custom-data-query-agent/query-server`,
+server** image to `ghcr.io/<owner>/pipewright/query-server`,
 triggers a Render deploy through the `RENDER_DEPLOY_HOOK_URL` secret, and
 waits for `/health` at the `RENDER_SERVICE_URL` variable. Without the secret
 it publishes the image and skips the deploy. `render.yaml` describes that

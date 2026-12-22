@@ -1,10 +1,14 @@
-# Custom Data Query Agent
+# Pipewright
 
-A data pipeline and query service written in Rust. It loads data from files,
-buckets, Postgres databases and REST APIs, checks every row, stores the result
-as versioned tables, and lets people ask questions about the data in plain
-language. Every question becomes one SQL `SELECT` that a SQL guard checks
-before it runs read-only.
+Pipewright is a data pipeline and query service written in Rust. (A wright
+is a builder.) It loads data from files, buckets, Postgres databases and REST
+APIs, checks every row, stores the result as versioned tables, and lets people
+ask questions about the data in plain language. Every question becomes one SQL
+`SELECT` that a SQL guard checks before it runs read-only.
+
+> Pipewright was called custom-data-query-agent until December 2026. The `cdq`
+> prefix on its binaries, crates and settings comes from that name and stays
+> as it is, so existing setups keep working.
 
 The services are small Rust programs that talk over gRPC and NATS. They run
 as separate processes that scale on their own, or together as one binary on a
@@ -43,7 +47,7 @@ flowchart LR
     client["cdq CLI, curl, web UI<br/>(API keys or sign-in tokens)"]
     model["Ollama or an<br/>OpenAI-style API"]
 
-    subgraph cdq["Custom Data Query Agent"]
+    subgraph cdq["Pipewright"]
         gateway["gateway<br/>public HTTP API"]
         ask["ask"]
         query["query<br/>DuckDB, read-only"]
