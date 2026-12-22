@@ -150,6 +150,19 @@ DATABASE_URL=postgres://cdq:cdq-local-only@localhost:5432/cdq loadtest/run-stage
 
 CI runs all of these on every push. See [Deployment and CI/CD](deployment.md).
 
+## Building the API docs
+
+Every crate documents its public types and functions with rustdoc. Build and
+open them with:
+
+```bash
+cargo doc --workspace --no-deps --open
+.github/scripts/rustdoc-index.sh target/doc   # optional: a landing page listing every crate
+```
+
+The `Rustdoc` workflow builds the same docs on every push and pull request,
+and can publish them to GitHub Pages (see [Deployment](deployment.md#rustdocyml)).
+
 ## Common problems
 
 - **`set INTERNAL_TOKEN_SECRET in .env`** when starting compose: copy

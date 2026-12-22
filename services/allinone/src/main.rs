@@ -13,6 +13,11 @@
 //! This keeps a free host (one small machine) practical: one container, the
 //! same environment variables as the Python server, nothing else to run.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 use std::future::Future;
 
 use cdq_common::internal_auth::InternalKey;

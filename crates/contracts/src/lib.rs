@@ -4,6 +4,10 @@
 //! `buf lint` and `buf breaking` on them, so a change that would break another
 //! service fails the build.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
 #![allow(clippy::all, missing_docs)]
 
 pub mod query {

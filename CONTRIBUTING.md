@@ -29,7 +29,12 @@ Run what CI runs for the parts you changed:
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps   # API docs build without warnings
 ```
+
+Document every public type and function with `///` comments, and start each
+crate with a `//!` paragraph that says what it is for; the
+[API docs](https://webobite.github.io/pipewright/) are generated from them.
 
 - **Contracts** (`proto/`): run `buf lint`. Don't change a field's number or
   type, or remove a field; add a new one instead. CI checks for breaking

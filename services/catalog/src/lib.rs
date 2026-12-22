@@ -10,6 +10,11 @@
 //! letter records, alerts (stored, and sent to a webhook when one is set)
 //! and table rollbacks.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod alerts;
 mod grpc;
 pub mod operations;

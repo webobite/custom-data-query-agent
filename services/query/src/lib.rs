@@ -7,6 +7,11 @@
 //! Only the gateway calls this service. Every call must carry a signed
 //! internal token for the `query` audience.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 mod cache;
 mod engine;
 mod grpc;

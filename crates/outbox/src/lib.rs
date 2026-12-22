@@ -13,6 +13,11 @@
 //! own schema. The DDL is in [`OUTBOX_DDL_DOC`] and in each service's first
 //! migration.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod consumer;
 pub mod events;
 pub mod nats;

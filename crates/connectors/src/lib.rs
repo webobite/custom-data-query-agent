@@ -24,6 +24,11 @@
 //! converts them to the pipeline's types and rejects the rows that do not fit,
 //! so a bad value is never silently turned into a null.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod files;
 pub mod frames;
 pub mod postgres;

@@ -161,6 +161,7 @@ for every way to run it, the tests, and the sample pipeline.
 | [Deployment and CI/CD](docs/deployment.md) | Workflows, hosting options, the load test, setup that is yours to do |
 | [Security](docs/security.md) | Trust boundaries, secrets, attack sets and dependency checks |
 | [Legacy Python server and TypeScript CLI](docs/legacy.md) | The original app, still in the repository |
+| [API docs (rustdoc)](https://webobite.github.io/pipewright/) | Every crate's types and functions, generated from the code; live once GitHub Pages is turned on (see [Deployment](docs/deployment.md#rustdocyml)) |
 
 ## Status
 

@@ -11,6 +11,11 @@
 //! Only the gateway calls this service. Every call must carry a signed
 //! internal token for the `ask` audience.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod model;
 pub mod prompt;
 

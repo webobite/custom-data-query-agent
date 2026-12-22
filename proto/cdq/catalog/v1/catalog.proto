@@ -11,7 +11,7 @@ import "google/protobuf/timestamp.proto";
 service CatalogService {
   rpc CreateSource(CreateSourceRequest) returns (Source);
   rpc CreatePipeline(CreatePipelineRequest) returns (Pipeline);
-  // Records a run as requested and publishes run.requested.<tenant> through
+  // Records a run as requested and publishes `run.requested.<tenant>` through
   // the outbox, in the same transaction.
   rpc RequestRun(RequestRunRequest) returns (Run);
   rpc GetRun(GetRunRequest) returns (Run);

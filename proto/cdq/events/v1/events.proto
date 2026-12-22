@@ -1,7 +1,7 @@
 syntax = "proto3";
 
 // Events that move between services on NATS JetStream.
-// Subjects are named by stage and tenant, for example run.requested.<tenant>.
+// Subjects are named by stage and tenant, for example `run.requested.<tenant>`.
 // Every event carries an envelope. The outbox row id is the event id, and the
 // relay also sends it as the Nats-Msg-Id header, so JetStream drops a resend
 // inside its duplicate window and consumers can skip an event they handled.
@@ -76,7 +76,7 @@ message PipelineSpec {
 }
 
 // Ingest read the source and staged the rows in object storage.
-// Subject: batch.staged.<tenant>.
+// Subject: `batch.staged.<tenant>`.
 message BatchStaged {
   Envelope envelope = 1;
   string run_id = 2;
@@ -94,7 +94,7 @@ message BatchStaged {
 }
 
 // Quality checked the batch and wrote the rows that passed.
-// Subject: batch.passed.<tenant>.
+// Subject: `batch.passed.<tenant>`.
 message BatchPassed {
   Envelope envelope = 1;
   string run_id = 2;
@@ -108,7 +108,7 @@ message BatchPassed {
 }
 
 // The lake writer committed the batch as one DuckLake snapshot.
-// Subject: batch.committed.<tenant>.
+// Subject: `batch.committed.<tenant>`.
 message BatchCommitted {
   Envelope envelope = 1;
   string run_id = 2;
@@ -124,7 +124,7 @@ message BatchCommitted {
 }
 
 // A stage failed the run for good. Existing tables are not touched.
-// Subject: run.failed.<tenant>.
+// Subject: `run.failed.<tenant>`.
 message RunFailed {
   Envelope envelope = 1;
   string run_id = 2;
@@ -141,7 +141,7 @@ message RunFailed {
   bool retryable = 8;
 }
 
-// table.rollback.<tenant>: put a lake table back to an earlier snapshot.
+// `table.rollback.<tenant>`: put a lake table back to an earlier snapshot.
 // Published by the catalog; handled by the lake writer.
 message RollbackRequested {
   Envelope envelope = 1;
@@ -151,7 +151,7 @@ message RollbackRequested {
   string requested_by = 5;
 }
 
-// table.rolled_back.<tenant>: what a rollback did. Published by the lake
+// `table.rolled_back.<tenant>`: what a rollback did. Published by the lake
 // writer; the catalog records it.
 message RollbackFinished {
   Envelope envelope = 1;
@@ -165,7 +165,7 @@ message RollbackFinished {
   string reason = 7;
 }
 
-// checks.degraded.<tenant>: a batch passed, but rejected at least the
+// `checks.degraded.<tenant>`: a batch passed, but rejected at least the
 // degraded share of its rows (QUALITY_DEGRADED_FRACTION). Published by
 // quality; heard by the agents service. Added in Phase 4.
 message ChecksDegraded {
@@ -193,7 +193,7 @@ message PipelineConfigChange {
   string column_map_json = 4;
 }
 
-// fix.proposed.<tenant>: the agents found a fix whose trial run passed and
+// `fix.proposed.<tenant>`: the agents found a fix whose trial run passed and
 // wait for a person to approve it. Published by the agents service.
 message FixProposed {
   Envelope envelope = 1;
@@ -208,7 +208,7 @@ message FixProposed {
   string trial_run_id = 7;
 }
 
-// fix.approved.<tenant>: a person (or a tenant's auto-apply setting for a
+// `fix.approved.<tenant>`: a person (or a tenant's auto-apply setting for a
 // listed low-risk fix) approved a proposed fix. Published by the agents
 // service; the catalog applies the change as a new pipeline version only on
 // this event, and refuses it if the pipeline moved past base_version.
@@ -219,14 +219,14 @@ message FixApproved {
   int32 base_version = 4;
   string fix_kind = 5;
   PipelineConfigChange change = 6;
-  // Who approved: a user subject, or "auto:<fix kind>".
+  // Who approved: a user subject, or `auto:<fix kind>`.
   string approved_by = 7;
   string summary = 8;
   // Start a run with the new version once it is applied.
   bool rerun = 9;
 }
 
-// fix.applied.<tenant>: what the catalog did with an approved fix.
+// `fix.applied.<tenant>`: what the catalog did with an approved fix.
 // Published by the catalog; the agents service records it.
 message FixApplied {
   Envelope envelope = 1;

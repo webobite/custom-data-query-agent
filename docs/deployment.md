@@ -11,6 +11,8 @@ flowchart LR
     pr["Push or pull request"] --> rust["rust.yml"]
     pr --> ci["ci.yml (legacy apps)"]
     pr --> codeql["codeql.yml"]
+    pr --> rustdoc["rustdoc.yml"]
+    rustdoc -->|"on main, when turned on"| pages["API docs on GitHub Pages"]
     main["Push to main"] --> ci
     ci -->|"passes"| deploy["deploy.yml"]
     deploy --> ghcr["Python server image<br/>to GHCR"]
@@ -46,6 +48,15 @@ test of the Python server image.
 
 Static security analysis for Python, TypeScript and Rust on pushes to `main`,
 pull requests and once a week.
+
+### `rustdoc.yml`
+
+Builds the API docs for every workspace crate with
+`cargo doc --workspace --no-deps`, with `RUSTDOCFLAGS=-D warnings` so a broken
+doc link or bad HTML in a doc comment fails the build. It adds a landing page
+that lists every crate (`.github/scripts/rustdoc-index.sh`). On `main` it can
+publish the docs to GitHub Pages; that stays off until you turn it on (step 14
+below), and until then the deploy job is skipped.
 
 ### `deploy.yml`
 
@@ -203,3 +214,7 @@ has been created for you. When you want to host it:
     change the host in `ingress.yaml` and apply the stage 1 overlay. Either
     way, run `cdq-load run --target https://your-host ...` against it before
     you rely on it; the CI figures come from one machine.
+14. **API docs on GitHub Pages (optional).** In the repository settings, set
+    **Pages > Build and deployment > Source** to **GitHub Actions**, then add
+    the Actions variable `RUSTDOC_PAGES` with the value `true`. The next push
+    to `main` publishes the docs at `https://webobite.github.io/pipewright/`.

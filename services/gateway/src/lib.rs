@@ -4,6 +4,11 @@
 //! the query, catalog, quality, ask and agents services over gRPC with a short-lived signed token
 //! that names the tenant and the caller.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 mod auth;
 mod error;
 mod limits;

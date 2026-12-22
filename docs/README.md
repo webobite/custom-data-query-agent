@@ -31,6 +31,7 @@ flowchart LR
 | [Deployment and CI/CD](deployment.md) | Workflows, hosting options, the load test, setup that is yours to do |
 | [Security](security.md) | Trust boundaries, secrets, attack sets and dependency checks |
 | [Legacy Python server and TypeScript CLI](legacy.md) | The original app, still in the repository |
+| [API docs (rustdoc)](https://webobite.github.io/pipewright/) | Every crate's types and functions, generated from the code; live once GitHub Pages is turned on (see [Deployment](deployment.md#rustdocyml)) |
 
 ## How the rebuild was done
 

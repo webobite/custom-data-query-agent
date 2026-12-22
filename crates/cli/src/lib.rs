@@ -10,6 +10,11 @@
 //! Everything the server or a model sends is shown with control characters
 //! removed, so a value cannot move the cursor or change the terminal.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 use std::time::Duration;
 
 use serde_json::{Value, json};
