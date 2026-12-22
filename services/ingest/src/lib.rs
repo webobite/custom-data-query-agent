@@ -24,6 +24,11 @@
 //! the transaction records the event id, so a repeat delivery after a crash
 //! stages once and announces once.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 use std::future::Future;
 use std::sync::Arc;
 

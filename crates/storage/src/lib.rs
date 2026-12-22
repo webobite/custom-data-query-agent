@@ -19,6 +19,11 @@
 //! Every key starts with the tenant id, so one tenant's files never sit under
 //! another's prefix: `<tenant>/staging/<run>/...` and `<tenant>/...` in the lake.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 

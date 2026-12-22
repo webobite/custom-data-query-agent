@@ -46,8 +46,8 @@ message Evidence {
   string agent = 2;
   string claim = 3;
   // Ids of what backs the claim, each prefixed with its kind, for example
-  // run:<uuid>, check:<run uuid>/not_null:email, schema:<run uuid>,
-  // snapshot:<n>, sample:<run uuid>/<row key>, log:<trace id>.
+  // `run:<uuid>`, `check:<run uuid>/not_null:email`, `schema:<run uuid>`,
+  // `snapshot:<n>`, `sample:<run uuid>/<row key>`, `log:<trace id>`.
   repeated string evidence_ids = 4;
   // The gateway calls the agent made, as METHOD path.
   repeated string tool_calls = 5;

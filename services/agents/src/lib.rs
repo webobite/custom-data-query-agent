@@ -25,6 +25,11 @@
 //! trials apply per incident and per tenant per day; at a limit the agents
 //! hand the incident to a person with what they found.
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod engine;
 mod grpc;
 pub mod handlers;

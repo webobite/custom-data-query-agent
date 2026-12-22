@@ -11,6 +11,11 @@
 //! Since Phase 2 it also does table rollbacks (`table.rollback.<tenant>`,
 //! see [`rollback`]).
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod lake;
 pub mod rollback;
 

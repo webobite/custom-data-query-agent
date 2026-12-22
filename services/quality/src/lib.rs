@@ -13,6 +13,11 @@
 //! are written in one Postgres transaction, so a repeat delivery changes
 //! nothing. The gateway reads rejects through gRPC (`ListRejects`).
 
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg",
+    html_favicon_url = "https://raw.githubusercontent.com/webobite/pipewright/main/docs/assets/logo.svg"
+)]
+
 pub mod checks;
 mod grpc;
 mod handler;
