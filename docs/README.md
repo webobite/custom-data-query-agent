@@ -1,6 +1,8 @@
 # Documentation
 
-Start with [Getting started](getting-started.md) to run the services, then
+New here? The [Local setup walkthrough](local-setup.md) gets the sample data
+answering queries in three commands, with screenshots of each step. Then see
+[Getting started](getting-started.md) for every way to run the services, and
 read [Architecture](architecture.md) for how they fit together.
 
 A suggested reading order:
@@ -20,6 +22,7 @@ flowchart LR
 
 | Page | What it covers |
 | --- | --- |
+| [Local setup walkthrough](local-setup.md) | The quickest first run, step by step with screenshots: build, health check, first query |
 | [Getting started](getting-started.md) | Running locally, the sample pipeline, running the tests |
 | [Architecture](architecture.md) | Services, contracts, events, exactly-once runs, tenancy and scaling |
 | [API reference](api.md) | Authentication, scopes, API keys and every route |
