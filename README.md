@@ -126,6 +126,10 @@ cargo run --bin cdq-allinone            # http://localhost:8000
 curl localhost:8000/health
 ```
 
+The first build takes a few minutes. The
+[Local setup walkthrough](docs/local-setup.md) shows what each step should
+print, with screenshots, and which warnings are safe to ignore.
+
 Run the full stack with Postgres, NATS and every service:
 
 ```bash
@@ -150,6 +154,7 @@ for every way to run it, the tests, and the sample pipeline.
 
 | Page | What it covers |
 | --- | --- |
+| [Local setup walkthrough](docs/local-setup.md) | The quickest first run, step by step with screenshots: build, health check, first query |
 | [Getting started](docs/getting-started.md) | Running locally, the sample pipeline, running the tests |
 | [Architecture](docs/architecture.md) | Services, contracts, events, exactly-once runs, tenancy and scaling |
 | [API reference](docs/api.md) | Authentication, scopes, API keys and every route |

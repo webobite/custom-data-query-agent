@@ -37,6 +37,8 @@ The all-in-one binary starts the gateway, query and ask services in one
 process with a random internal signing key. It serves the sample CSV
 (`mcp-server-python/data/sample_data.csv`) read-only, like the original Python
 server. Without `API_KEY` or `DATABASE_URL` it is open for reading only.
+For what each command should print, with screenshots, see the
+[Local setup walkthrough](local-setup.md).
 
 Add settings to turn on more of the system in the same process:
 
